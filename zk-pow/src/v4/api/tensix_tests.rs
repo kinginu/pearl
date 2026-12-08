@@ -1,16 +1,30 @@
 //! Plaintext tests of the Tensix device: the replay against the silicon-checked model
 //! vectors, the jackpot policy against its Python port, and plain proofs end to end.
 
+use std::collections::HashMap;
+
+use base64::Engine;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use sha2::{Digest, Sha256};
+
 use crate::v4::api::dtype::fp8_e4m3_to_f32;
-use crate::v4::api::jackpot_policy::JackpotPolicy;
-use crate::v4::api::primitives::IncompleteBlockHeader;
+use crate::v4::api::jackpot_policy::{JackpotPolicy, OperandStrip};
+use crate::v4::api::mine::mine_with_rng;
+use crate::v4::api::noise::{OperandNoise, sample_line};
+use crate::v4::api::prequant::{BLOCK_SIZE, exact_norms, open_prequant};
+use crate::v4::api::primitives::{BlockHeader, Hash256, IncompleteBlockHeader};
 use crate::v4::api::public_params::Device;
+use crate::v4::api::quantization::Fp8E4M3Quant;
 use crate::v4::api::utils::{TENSIX_LANE_PRODUCTS, Tensix, TensixPolicyExponents};
+use crate::v4::api::verify::verify_plain_proof;
 use crate::v4::api::zk::{Fp8Job, Fp8Prover, sample_dense_statement_for_device};
-use crate::v4::circuit::unpredictability::grid_exponent_from_binades;
+use crate::v4::circuit::unpredictability::{budget, grid_exponent_from_binades};
 
 const VECTORS: &str = include_str!("../../../tests/tensix/model_vectors.txt");
+const POLICY_FIXTURE: &str = include_str!("../../../tests/tensix/policy_fixture.txt");
 const SENTINEL_REJECTED: u32 = 0xFFFF_FFFF;
+const RANK: usize = 32;
 
 fn hex_bytes(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -349,6 +363,317 @@ fn zero_knowledge_entries_reject_tensix_cleanly() {
         assert_eq!(
             (arithmetic.window_bits, arithmetic.strip_g),
             (window_bits, device.downscale_g())
+        );
+    }
+}
+
+// ---- The jackpot policy against its Python port ----
+
+fn sha256_hex(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn le16(values: &[u16]) -> Vec<u8> {
+    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+}
+
+fn triangular(x: u64) -> i32 {
+    (x & 127) as i32 + ((x >> 16) & 127) as i32 - 127
+}
+
+fn pow2_scale(exponent: i32) -> u16 {
+    ((127 + exponent) << 7) as u16
+}
+
+/// Mirror of `gen_side` in the fixture generator: integer-only operand families.
+fn gen_side(family: &str, seed: u64, rows: usize, k: usize) -> (Vec<i8>, Vec<u16>) {
+    let mut rng = SplitMix64(seed);
+    let n = rows * k;
+    let mut scales = vec![0x3F80u16; n / BLOCK_SIZE];
+    let mut ints: Vec<i32> = match family {
+        "zero" => vec![0; n],
+        "tri" | "scalespread" | "blockheavy" => (0..n).map(|_| triangular(rng.next())).collect(),
+        "uniform" => (0..n).map(|_| (rng.next() % 255) as i32 - 127).collect(),
+        "sparse75" => (0..n)
+            .map(|_| {
+                let x = rng.next();
+                if (x >> 40) & 3 == 0 { triangular(x) } else { 0 }
+            })
+            .collect(),
+        "flat" => (0..n).map(|_| if rng.next() & 1 == 1 { 96 } else { -96 }).collect(),
+        "flatspike" => (0..n).map(|_| if rng.next() & 1 == 1 { 92 } else { -92 }).collect(),
+        "lanespike" => (0..n).map(|_| triangular(rng.next()) >> 3).collect(),
+        "anchor" => (0..n).map(|_| triangular(rng.next()) >> 3).collect(),
+        "spike" => (0..n).map(|_| triangular(rng.next()) >> 5).collect(),
+        other => panic!("unknown family {other}"),
+    };
+    match family {
+        "lanespike" => ints.iter_mut().step_by(8).for_each(|x| *x = 127),
+        "scalespread" => scales.iter_mut().for_each(|s| *s = pow2_scale((rng.next() % 9) as i32 - 4)),
+        "blockheavy" => scales.iter_mut().for_each(|s| {
+            let x = rng.next();
+            *s = pow2_scale(((x >> 8) % 7) as i32 - 3) | (x & 0x7F) as u16;
+        }),
+        "anchor" | "spike" | "flatspike" => {
+            let exponent = match family {
+                "anchor" => 3,
+                "spike" => 5,
+                _ => 2,
+            };
+            for row in 0..rows {
+                if family == "flatspike" {
+                    ints[row * k..row * k + BLOCK_SIZE].iter_mut().for_each(|x| *x /= 4);
+                }
+                ints[row * k] = 127;
+                scales[row * (k / BLOCK_SIZE)] = pow2_scale(exponent);
+            }
+        }
+        _ => {}
+    }
+    (ints.into_iter().map(|x| i8::try_from(x).unwrap()).collect(), scales)
+}
+
+struct PolicyCase {
+    name: String,
+    k: usize,
+    h: usize,
+    w: usize,
+    a: (Vec<i8>, Vec<u16>),
+    b: (Vec<i8>, Vec<u16>),
+    fields: HashMap<&'static str, &'static str>,
+}
+
+impl PolicyCase {
+    fn field(&self, key: &str) -> &'static str {
+        self.fields.get(key).unwrap_or_else(|| panic!("{}: missing {key}", self.name))
+    }
+
+    fn u16_list(&self, key: &str) -> Vec<u16> {
+        self.field(key)
+            .split(',')
+            .map(|x| u16::from_str_radix(x, 16).unwrap())
+            .collect()
+    }
+}
+
+fn policy_cases() -> Vec<PolicyCase> {
+    let mut cases = Vec::new();
+    let mut lines = POLICY_FIXTURE.lines().filter(|line| !line.starts_with('#'));
+    while let Some(head) = lines.next() {
+        let mut words = head.split(' ');
+        assert_eq!(words.next(), Some("case"));
+        let name = words.next().unwrap().to_string();
+        let kind = words.next().unwrap();
+        let args: HashMap<&str, &str> = words.map(|word| word.split_once('=').unwrap()).collect();
+        let (k, h, w): (usize, usize, usize) = (
+            args["k"].parse().unwrap(),
+            args["h"].parse().unwrap(),
+            args["w"].parse().unwrap(),
+        );
+        let side = |tag: &str, rows: usize| match kind {
+            "gen" => gen_side(
+                args[format!("fam_{tag}").as_str()],
+                args[format!("seed_{tag}").as_str()].parse().unwrap(),
+                rows,
+                k,
+            ),
+            "explicit" => {
+                let decode = |key: String| base64::engine::general_purpose::STANDARD.decode(args[key.as_str()]).unwrap();
+                let ints = decode(format!("{tag}_ints")).into_iter().map(|x| x as i8).collect();
+                let scales = decode(format!("{tag}_scales"))
+                    .chunks(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect();
+                (ints, scales)
+            }
+            other => panic!("unknown case kind {other}"),
+        };
+        let (a, b) = (side("a", h), side("b", w));
+        let mut fields = HashMap::new();
+        for line in lines.by_ref() {
+            if line == "end" {
+                break;
+            }
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            fields.insert(key, value);
+        }
+        cases.push(PolicyCase {
+            name,
+            k,
+            h,
+            w,
+            a,
+            b,
+            fields,
+        });
+    }
+    cases
+}
+
+fn noise_lines(key: &Hash256, side: u8, factor: u8, count: usize) -> Vec<u8> {
+    let mut lines = vec![0u8; count * RANK];
+    for (index, line) in lines.chunks_mut(RANK).enumerate() {
+        sample_line(key, side, factor, index as u32, line);
+    }
+    lines
+}
+
+/// Rust and the Python policy port agree on every fixture case: the rebuilt operands,
+/// every check's quantities, the census grids and skip count, the tile and the fold.
+#[test]
+fn policy_matches_python_port() {
+    let policy = JackpotPolicy::for_device(Device::Tensix);
+    let quant = Fp8E4M3Quant::new(Device::Tensix);
+    let cases = policy_cases();
+    assert!(cases.len() >= 40, "{} cases", cases.len());
+    let mut verdicts: HashMap<&str, usize> = HashMap::new();
+    for case in &cases {
+        let name = &case.name;
+        let (k, h, w) = (case.k, case.h, case.w);
+        let key = |field: &str| -> Hash256 { hex_bytes(case.field(field)).try_into().unwrap() };
+        let (key_a, key_b) = (key("key_a"), key("key_b"));
+        let noise_a = OperandNoise {
+            e: noise_lines(&key_a, 0, 0, h),
+            f: noise_lines(&key_b, 0, 1, k),
+        };
+        let noise_b = OperandNoise {
+            e: noise_lines(&key_b, 1, 0, w),
+            f: noise_lines(&key_b, 1, 1, k),
+        };
+        let as_bytes = |ints: &[i8]| ints.iter().map(|&x| x as u8).collect::<Vec<u8>>();
+        let inputs_sha = sha256_hex(&[
+            &as_bytes(&case.a.0),
+            &le16(&case.a.1),
+            &as_bytes(&case.b.0),
+            &le16(&case.b.1),
+            &noise_a.e,
+            &noise_a.f,
+            &noise_b.e,
+            &noise_b.f,
+        ]);
+        assert_eq!(inputs_sha, case.field("inputs_sha"), "{name}: inputs");
+
+        let build = |tag: &str, (ints, scales): &(Vec<i8>, Vec<u16>), rows: usize, noise: &OperandNoise| {
+            let clean = open_prequant(ints, scales, rows, k, BLOCK_SIZE).unwrap();
+            let norms = exact_norms(ints, scales, rows, k, BLOCK_SIZE).unwrap();
+            let built = quant.noisy_quantize(ints, scales, noise, &norms).unwrap();
+            assert_eq!(built.alpha, case.u16_list(&format!("{tag}_alpha")), "{name}: {tag} alpha");
+            assert_eq!(built.beta, case.u16_list(&format!("{tag}_beta")), "{name}: {tag} beta");
+            assert_eq!(built.l2, case.u16_list(&format!("{tag}_l2")), "{name}: {tag} l2");
+            assert_eq!(
+                hex_bytes(case.field(&format!("{tag}_prime_head"))),
+                built.noised_part[..32],
+                "{name}: {tag} operand head"
+            );
+            assert_eq!(
+                sha256_hex(&[&built.noised_part]),
+                case.field(&format!("{tag}_prime_sha")),
+                "{name}: {tag} operand"
+            );
+            OperandStrip { clean, built }
+        };
+        let a = build("a", &case.a, h, &noise_a);
+        let b = build("b", &case.b, w, &noise_b);
+
+        // Every check's quantities, including the checks past the first failure.
+        let report = policy.diagnose(&a, &b, k).unwrap();
+        assert_eq!(report.replace('\n', "|"), case.field("report"), "{name}: report");
+        let first_fail = case.field("first_fail");
+        assert!(
+            report.starts_with(&format!("jackpot policy rejected ({first_fail})")),
+            "{name}"
+        );
+        let skippable: u64 = case.field("skippable").parse().unwrap();
+        assert!(
+            report.contains(&format!("skippable={skippable} budget={}", budget(k, h, w))),
+            "{name}"
+        );
+        assert_eq!(
+            budget(k, h, w),
+            case.field("budget").parse::<u64>().unwrap(),
+            "{name}: budget"
+        );
+
+        // The census grids, one per lane, and the replayed tile.
+        let (tile, grids) = policy.census_grids(&a, &b, k, h, w).unwrap();
+        assert!(grids.iter().all(|cell| cell.len() == k / TENSIX_LANE_PRODUCTS), "{name}");
+        let flat_grids: Vec<u16> = grids.iter().flatten().map(|&grid| u16::try_from(grid).unwrap()).collect();
+        let grid_head: Vec<u16> = case.field("grid_head").split(',').map(|x| x.parse().unwrap()).collect();
+        assert_eq!(flat_grids[..grid_head.len()], grid_head, "{name}: grid head");
+        assert_eq!(sha256_hex(&[&le16(&flat_grids)]), case.field("grid_sha"), "{name}: grids");
+        let tile_bits: Vec<u32> = tile.iter().map(|x| x.to_bits()).collect();
+        let tile_head: Vec<u32> = case.field("tile_head").split(',').map(hex32).collect();
+        assert_eq!(tile_bits[..tile_head.len()], tile_head, "{name}: tile head");
+        let tile_bytes: Vec<u8> = tile_bits.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(sha256_hex(&[&tile_bytes]), case.field("tile_sha"), "{name}: tile");
+
+        // The verdict of the verifier's entry and the lottery message.
+        let message = policy.evaluate(&a, &b, k, h, w).unwrap();
+        let passed = case.field("passed") == "1";
+        assert_eq!(message.is_some(), passed, "{name}: verdict");
+        assert_eq!(passed, first_fail == "passed", "{name}");
+        if let Some(message) = message {
+            assert_eq!(message.to_vec(), hex_bytes(case.field("fold")), "{name}: fold");
+        }
+        *verdicts.entry(first_fail).or_default() += 1;
+    }
+    // The fixture exercises acceptance and a rejection by each reachable check.
+    for verdict in [
+        "passed",
+        "noise floor (B)",
+        "unpredictable summands",
+        "noise coverage (A)",
+        "noise coverage (B)",
+    ] {
+        assert!(
+            verdicts.contains_key(verdict),
+            "no fixture case ends in {verdict}: {verdicts:?}"
+        );
+    }
+}
+
+// ---- Plain proofs end to end ----
+
+/// A mined Tensix proof verifies through the common entry, and only as Tensix: the
+/// device byte is bound into the noise seeds, so the other profiles replay another tile.
+#[test]
+fn plain_proof_verifies_only_under_the_committed_device() {
+    let parent = BlockHeader::default();
+    let header = IncompleteBlockHeader {
+        prev_block: parent.block_hash(),
+        nbits: 0x1e00ffff, // About one in 64 tickets of a 16x16x1024 tile wins.
+        ..Default::default()
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(0x7E4);
+    let proof = mine_with_rng(&header, &parent, Device::Tensix, &mut rng).unwrap();
+    assert_eq!(proof.job.common.device, Device::Tensix);
+    verify_plain_proof(&header, &proof, None).unwrap();
+
+    // The wire form carries the device byte and survives a round trip.
+    let restored = crate::v4::api::plain_proof::PlainProofV4::from_bytes(&proof.to_bytes().unwrap()).unwrap();
+    assert_eq!(restored.job.common.device, Device::Tensix);
+    verify_plain_proof(&header, &restored, None).unwrap();
+
+    for device in Device::ALL {
+        let mut switched = proof.clone();
+        switched.job.common.device = device;
+        assert!(
+            verify_plain_proof(&header, &switched, None).is_err(),
+            "{device:?} accepted a Tensix proof"
+        );
+    }
+    // And the converse: a proof mined for another profile does not verify as Tensix.
+    for device in Device::ALL {
+        let mut proof = mine_with_rng(&header, &parent, device, &mut rng).unwrap();
+        verify_plain_proof(&header, &proof, None).unwrap();
+        proof.job.common.device = Device::Tensix;
+        assert!(
+            verify_plain_proof(&header, &proof, None).is_err(),
+            "Tensix accepted a {device:?} proof"
         );
     }
 }
