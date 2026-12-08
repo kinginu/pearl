@@ -40,6 +40,7 @@ use super::columns::{
     NUM_MATMUL_PUBLIC_INPUTS, NUM_MATMUL_TENSIX_COLUMNS, STEPS_PER_ROW, StepView, TermView, lane_of,
 };
 // The product model and both row functions live with the tables they generate.
+use crate::v4::circuit::luts::tensix::SHIFT_CAP;
 pub(crate) use crate::v4::circuit::luts::tensix::{PRODUCT_EXPONENT_BIAS, TensixProduct, bit_length, tensix_shift_power};
 #[cfg(test)]
 pub(crate) use crate::v4::circuit::luts::tensix::{TENSIX_ALIGN_SLOTS, tensix_align_row};
@@ -54,6 +55,10 @@ use crate::v4::circuit::utils::symbolic_evaluator::SymbolicEvaluator;
 pub(crate) const LANE_EXPONENT_OFFSET: u64 = 108;
 /// Lane sums enter the three-term add as `S_L * 2^13` (10 to 23 fractional bits).
 pub(crate) const LANE_TERM_LIFT: u32 = 13;
+/// Largest product significand `P = 16*qa*qb`.
+const MAX_PRODUCT: u64 = 16 * 15 * 15;
+// TensixShift's cap matches the PIP's `min(n, 31)` only while every lane term is below 2^(cap - 1).
+const _: () = assert!((LANE_WIDTH as u64 * MAX_PRODUCT) << LANE_TERM_LIFT < 1 << (SHIFT_CAP - 1));
 /// Offset of the term value limbs: `Y + 2^28 in [0, 2^29)`.
 pub(crate) const TERM_VALUE_OFFSET: i64 = 1 << 28;
 /// A nonzero step output with FP32 exponent field `R` has binade `R - 127 + 139 = R + 12`.
