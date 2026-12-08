@@ -1635,29 +1635,74 @@ mod tests {
                 }),
             ),
         ];
+        assert_forgery_verdicts(&fx, forgeries);
+    }
+
+    /// Two products of one row exchanged between lanes, the cell re-witnessed so that every
+    /// AIR constraint and LUT lookup holds: only the InputQuant -> Matmul channel rejects.
+    #[test]
+    fn tensix_operand_swap_is_rejected_by_the_operand_channel() {
+        use super::super::matmul_tensix::MATMUL_TENSIX_COL_MAP;
+        use super::super::matmul_tensix::forgery::forge_product_swap;
+
+        let (header, mut plain) = fixture_job();
+        plain.job.common.device = Device::Tensix;
+        let fx = build_fixture_from_job(header, plain);
+        let rows_per_cell = fx.input_quant.k / 32;
+        let forgery: MatmulForgery<F> = Box::new(move |cols, words, skips| {
+            let m = &MATMUL_TENSIX_COL_MAP;
+            for cell in 0..words.len() {
+                let rows = cell * rows_per_cell..(cell + 1) * rows_per_cell;
+                let r = rows.start + 1;
+                for (x, y) in [(0usize, 8usize), (1, 9), (3, 12), (7, 15)] {
+                    if cols[m.operand_codes_a[x]][r] == cols[m.operand_codes_a[y]][r]
+                        && cols[m.operand_codes_b[x]][r] == cols[m.operand_codes_b[y]][r]
+                    {
+                        continue;
+                    }
+                    let (word, count) = forge_product_swap(cols, rows.clone(), r, x, y);
+                    if word != words[cell] {
+                        words[cell] = word;
+                        skips[cell] = count;
+                        return;
+                    }
+                    // The swap is an involution: undo it and try the next pair.
+                    forge_product_swap(cols, rows.clone(), r, x, y);
+                }
+            }
+            panic!("no swap changes a cell word");
+        });
+        let verdicts = assert_forgery_verdicts(&fx, [("products exchanged between two lanes", false, forgery)]);
+        let operand_channel = format!("Cross-table lookup {} ", 2);
+        assert!(verdicts[0].contains(&operand_channel), "{}", verdicts[0]);
+    }
+
+    /// Proves each forged matmul fill and verifies it against the forger's own public
+    /// inputs, so that only the proof can fail. Returns the prover or verifier errors.
+    fn assert_forgery_verdicts<const N: usize>(fx: &Fp8Fixture, forgeries: [(&str, bool, MatmulForgery<F>); N]) -> Vec<String> {
         let mut timing = TimingTree::default();
-        let preprocessed = build_system(&fx).preprocessed_data::<C>(&mut timing);
+        let preprocessed = build_system(fx).preprocessed_data::<C>(&mut timing);
         let cap = preprocessed.cap();
+        let mut verdicts = Vec::new();
         for (what, honest, forge) in forgeries {
-            let mut system = build_system(&fx);
+            let mut system = build_system(fx);
             system.matmul_forgery = Some(forge);
-            let proof = match system.prove::<C>(&witness(&fx), |_| STATEMENT_DIGEST, &preprocessed, None, &mut timing) {
+            let proof = match system.prove::<C>(&witness(fx), |_| STATEMENT_DIGEST, &preprocessed, None, &mut timing) {
                 Ok(proof) => proof,
                 Err(error) => {
                     assert!(!honest, "{what}: {error:#}");
-                    println!("{what}: the prover fails: {error:#}");
+                    verdicts.push(format!("prover: {error:#}"));
                     continue;
                 }
             };
-            // The forger's own public inputs are the expectation: only the proof can fail.
             let claimed: [Vec<F>; NUM_TABLES] = core::array::from_fn(|t| proof.public_inputs[t].clone());
             system.bind_statement_digest(STATEMENT_DIGEST);
             let verdict = system.verify::<C>(&proof, &claimed, &cap);
-            if let Err(error) = &verdict {
-                println!("{what}: the verifier rejects: {error:#}");
-            }
             assert_eq!(verdict.is_ok(), honest, "{what}");
+            verdicts.push(verdict.err().map(|error| format!("verifier: {error:#}")).unwrap_or_default());
+            println!("{what}: {}", verdicts.last().unwrap());
         }
+        verdicts
     }
 
     fn check_batch_roundtrip(fx: Fp8Fixture) {

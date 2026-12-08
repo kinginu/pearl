@@ -911,18 +911,45 @@ fn bitlen(x: i128) -> i128 {
 }
 
 /// Returns the cell's rows; pushes one honest-statistics entry per row into `events` if given.
-fn witness_cell(ctx: &Ctx, cell: usize, ov_in: Option<&Ov>, mut events: Option<&mut Vec<Events>>) -> Vec<Row> {
+fn witness_cell(ctx: &Ctx, cell: usize, ov_in: Option<&Ov>, events: Option<&mut Vec<Events>>) -> Vec<Row> {
+    let ovs: &[Ov] = match ov_in {
+        Some(o) => std::slice::from_ref(o),
+        None => &[],
+    };
+    let src: Vec<(usize, usize)> = (0..ctx.rpc()).map(|j| (cell, j)).collect();
+    witness_cell_x(ctx, cell, &src, ovs, 0, events)
+}
+
+/// Review 3: physical position `j` of cell `phys` holds the schedule columns and operands of honest
+/// row `src[j] = (cell, row)`; overrides at several rows. `final_mode` 0: IS_CELL_FINAL travels with
+/// the row; 1: it stays positional. The accumulator, the census and the skip count follow the
+/// physical order and reset after every row flagged final (the forger's best repair).
+fn witness_cell_x(
+    ctx: &Ctx,
+    phys: usize,
+    src: &[(usize, usize)],
+    ovs: &[Ov],
+    final_mode: u8,
+    mut events: Option<&mut Vec<Events>>,
+) -> Vec<Row> {
     let rpc = ctx.rpc();
-    let (a, b, la, lb) = ctx.cell_operands(cell);
     let none = Ov::at(usize::MAX);
-    let cell_ov = ov_in.unwrap_or(&none);
+    let mut cell_ov = Ov::at(usize::MAX);
+    for o in ovs {
+        cell_ov.e_cell_delta += o.e_cell_delta;
+    }
+    let cell_ov = &cell_ov;
+    let mut finals: Vec<bool> = Vec::new();
     let mut out_rows: Vec<Row> = Vec::with_capacity(rpc);
     let mut acc: (i128, i128, i128) = (0, 0, 0);
     let mut census_in: Vec<CensusRow> = Vec::new();
     for j in 0..rpc {
         let mut ev = Events::default();
-        let ov = if cell_ov.row == j { cell_ov } else { &none };
-        let honest: &View = ctx.rows[cell * rpc + j].borrow();
+        let ov = ovs.iter().find(|o| o.row == j).unwrap_or(&none);
+        let (sc, sj) = src[j];
+        let honest: &View = ctx.rows[sc * rpc + sj].borrow();
+        let positional: &View = ctx.rows[phys * rpc + j].borrow();
+        let (a, b, la, lb) = ctx.cell_operands(sc);
         let mut row: Row = [F::ZERO; NUM_MATMUL_TENSIX_COLUMNS];
         let v: &mut View = row.borrow_mut();
         v.is_cell_final = honest.is_cell_final;
@@ -936,11 +963,23 @@ fn witness_cell(ctx: &Ctx, cell: usize, ov_in: Option<&Ov>, mut events: Option<&
         v.operand_index_base_b = honest.operand_index_base_b;
         v.col_carry = honest.col_carry;
         v.col_carry_inv = honest.col_carry_inv;
+        if final_mode == 1 {
+            v.is_cell_final = positional.is_cell_final;
+            v.cell_step_inv = if positional.is_cell_final == F::ONE {
+                F::ZERO
+            } else {
+                (v.cell_step - F::from_canonical_usize(rpc - 1))
+                    .try_inverse()
+                    .unwrap_or(F::ZERO)
+            };
+        }
+        let is_final = v.is_cell_final == F::ONE;
+        finals.push(is_final);
 
-        let mut ca: Vec<u8> = a[j * 32..j * 32 + 32].to_vec();
-        let mut cb: Vec<u8> = b[j * 32..j * 32 + 32].to_vec();
-        let mut lam_a: Vec<u64> = la[j * 32..j * 32 + 32].to_vec();
-        let mut lam_b: Vec<u64> = lb[j * 32..j * 32 + 32].to_vec();
+        let mut ca: Vec<u8> = a[sj * 32..sj * 32 + 32].to_vec();
+        let mut cb: Vec<u8> = b[sj * 32..sj * 32 + 32].to_vec();
+        let mut lam_a: Vec<u64> = la[sj * 32..sj * 32 + 32].to_vec();
+        let mut lam_b: Vec<u64> = lb[sj * 32..sj * 32 + 32].to_vec();
         if let Some((x, y, with_lambda)) = ov.swap {
             ca.swap(x, y);
             cb.swap(x, y);
@@ -1137,7 +1176,7 @@ fn witness_cell(ctx: &Ctx, cell: usize, ov_in: Option<&Ov>, mut events: Option<&
             step_out[s] = (out.1, z);
             cur = out;
         }
-        if honest.is_cell_final == F::ONE {
+        if is_final {
             let z1 = step_out[1].1;
             let word = cur.0 * (1i128 << 31) + cur.1 * (1 << 23) + cur.2 - (1 << 23) * (!z1) as i128 + ov.result_delta;
             let (lo, hi) = split16(word);
@@ -1154,50 +1193,59 @@ fn witness_cell(ctx: &Ctx, cell: usize, ov_in: Option<&Ov>, mut events: Option<&
             events.push(ev);
         }
     }
-    // Census post-pass with the smallest admissible claims.
-    let mut e_cell = 0i128;
-    for (_, binades, steps) in &census_in {
-        for &bn in binades.iter() {
-            e_cell = e_cell.max(bn);
+    // Census post-pass with the smallest admissible claims, per run of rows ending at a final flag.
+    let mut start = 0usize;
+    while start < rpc {
+        let mut end = start;
+        while end < rpc - 1 && !finals[end] {
+            end += 1;
         }
-        for &(exp, z) in steps {
-            if !z {
-                e_cell = e_cell.max(exp + 12);
+        let mut e_cell = 0i128;
+        for (_, binades, steps) in &census_in[start..=end] {
+            for &bn in binades.iter() {
+                e_cell = e_cell.max(bn);
             }
-        }
-    }
-    let cell_zero = e_cell == 0;
-    let e_cell = e_cell + cell_ov.e_cell_delta;
-    let mut skips = 0i128;
-    for (j, row) in out_rows.iter_mut().enumerate() {
-        let ov = if cell_ov.row == j { cell_ov } else { &none };
-        let anchor = census_in[j].0;
-        let v: &mut View = row.borrow_mut();
-        let e_row = e_cell + ov.e_cell_row_delta;
-        v.e_cell = fi(e_row);
-        let nz = ov.nz_set.unwrap_or(!cell_zero);
-        v.cell_nonzero = F::from_bool(nz);
-        for l in 0..4 {
-            let g = if cell_zero {
-                0
-            } else if anchor[l] == 0 {
-                e_row
-            } else {
-                (anchor[l] + 128).max(e_row)
-            } + ov.grid_delta[l];
-            v.lanes[l].grid = fi(g);
-            for i in 8 * l..8 * l + 8 {
-                let lam = fu(v.lambda_a[i]) as i128 + fu(v.lambda_b[i]) as i128;
-                let mut skip = nz && g != 0 && lam < 128 * g + 45952;
-                if ov.skip_clear == Some(i) || ov.skip_clear_all {
-                    skip = false;
+            for &(exp, z) in steps {
+                if !z {
+                    e_cell = e_cell.max(exp + 12);
                 }
-                v.skip_flag[i] = F::from_bool(skip);
-                skips += skip as i128;
             }
         }
-        skips += ov.cell_skips_delta;
-        v.cell_skips = fi(skips);
+        let cell_zero = e_cell == 0;
+        let e_cell = e_cell + cell_ov.e_cell_delta;
+        let mut skips = 0i128;
+        for j in start..=end {
+            let row = &mut out_rows[j];
+            let ov = ovs.iter().find(|o| o.row == j).unwrap_or(&none);
+            let anchor = census_in[j].0;
+            let v: &mut View = row.borrow_mut();
+            let e_row = e_cell + ov.e_cell_row_delta;
+            v.e_cell = fi(e_row);
+            let nz = ov.nz_set.unwrap_or(!cell_zero);
+            v.cell_nonzero = F::from_bool(nz);
+            for l in 0..4 {
+                let g = if cell_zero {
+                    0
+                } else if anchor[l] == 0 {
+                    e_row
+                } else {
+                    (anchor[l] + 128).max(e_row)
+                } + ov.grid_delta[l];
+                v.lanes[l].grid = fi(g);
+                for i in 8 * l..8 * l + 8 {
+                    let lam = fu(v.lambda_a[i]) as i128 + fu(v.lambda_b[i]) as i128;
+                    let mut skip = nz && g != 0 && lam < 128 * g + 45952;
+                    if ov.skip_clear == Some(i) || ov.skip_clear_all {
+                        skip = false;
+                    }
+                    v.skip_flag[i] = F::from_bool(skip);
+                    skips += skip as i128;
+                }
+            }
+            skips += ov.cell_skips_delta;
+            v.cell_skips = fi(skips);
+        }
+        start = end + 1;
     }
     out_rows
 }
@@ -2493,4 +2541,1068 @@ fn r9_rejected_codes_fail_a_lookup() {
         }
     }
     println!("R9 {bindings} bindings of the rejected rows, each failing the anchor range check");
+}
+
+// ==================================================================================================
+// Review 3: forgeries spanning several rows or cells, the schedule, phantom rows, registration
+// ==================================================================================================
+mod review3 {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::v4::api::public_params::Device;
+    use crate::v4::circuit::ctl::{Table, all_cross_table_lookups, lut_inventories, lut_tables};
+    use crate::v4::circuit::matmul_b200_stark::stark::{MatmulScheduleView, eval_matmul_schedule_constraints};
+    use crate::v4::circuit::scale_stark::stark::ScaleProgram;
+    use crate::v4::circuit::utils::native_evaluator::NativeEvaluator;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+    struct Verdict {
+        schedule: bool,
+        constraint: bool,
+        lookup: bool,
+        operand: bool,
+    }
+
+    impl Verdict {
+        fn accepted(&self) -> bool {
+            !(self.constraint || self.lookup || self.operand)
+        }
+    }
+
+    fn schedule_of(v: &View) -> MatmulScheduleView<F> {
+        MatmulScheduleView {
+            is_cell_final: v.is_cell_final,
+            is_padding: v.is_padding,
+            cell_step: v.cell_step,
+            cell_step_inv: v.cell_step_inv,
+            out_row: v.out_row,
+            out_col: v.out_col,
+            padding_onset_inv: v.padding_onset_inv,
+            operand_index_base_a: v.operand_index_base_a,
+            operand_index_base_b: v.operand_index_base_b,
+            col_carry: v.col_carry,
+            col_carry_inv: v.col_carry_inv,
+        }
+    }
+
+    /// Whether the shared schedule constraints alone reject the frame.
+    fn schedule_bad(ctx: &Ctx, i: usize, lv: &Row, nv: &Row) -> bool {
+        let n = ctx.rows.len();
+        let mut consumer = ConstraintConsumer::<F>::new(
+            vec![
+                F::from_canonical_u64(0x1357_9BDF_0246_8ACE),
+                F::from_canonical_u64(0x0F1E_2D3C_4B5A_6978),
+            ],
+            F::from_bool(i != n - 1),
+            F::from_bool(i == 0),
+            F::from_bool(i == n - 1),
+        );
+        let (l, x): (&View, &View) = (lv.borrow(), nv.borrow());
+        {
+            let mut eval = NativeEvaluator::new(&mut consumer);
+            eval_matmul_schedule_constraints(&schedule_of(l), &schedule_of(x), &ctx.pis, &mut eval);
+        }
+        consumer.accumulators().into_iter().any(|acc| acc != F::ZERO)
+    }
+
+    /// Every check on a set of replaced rows (global index -> row), without early exit.
+    fn judge(ctx: &Ctx, new_rows: &BTreeMap<usize, Row>) -> Verdict {
+        let n = ctx.rows.len();
+        let get = |i: usize| -> &Row { new_rows.get(&i).unwrap_or(&ctx.rows[i]) };
+        let mut verdict = Verdict::default();
+        let mut frames = BTreeSet::new();
+        for (&i, r) in new_rows {
+            verdict.lookup |= ctx.lookup_bad(r).is_some();
+            verdict.operand |= ctx.operand_bad(r);
+            frames.insert(i);
+            frames.insert((i + n - 1) % n);
+        }
+        for i in frames {
+            verdict.constraint |= ctx.frame_bad(i, get(i), get((i + 1) % n));
+            verdict.schedule |= schedule_bad(ctx, i, get(i), get((i + 1) % n));
+        }
+        verdict
+    }
+
+    fn cell_map(ctx: &Ctx, cell: usize, rows: Vec<Row>) -> BTreeMap<usize, Row> {
+        let base = cell * ctx.rpc();
+        rows.into_iter().enumerate().map(|(j, r)| (base + j, r)).collect()
+    }
+
+    /// The operand tuples `(key, packed codes, lambda, lambda)` a set of rows sends, as a sorted multiset.
+    fn operand_multiset(rows: &[Row]) -> Vec<[u64; 4]> {
+        let mut out = Vec::new();
+        for row in rows {
+            let v: &View = row.borrow();
+            if v.is_padding == F::ONE {
+                continue;
+            }
+            for (base, codes, lambdas) in [
+                (v.operand_index_base_a, &v.operand_codes_a, &v.lambda_a),
+                (v.operand_index_base_b, &v.operand_codes_b, &v.lambda_b),
+            ] {
+                for i in 0..16 {
+                    out.push([
+                        fu(base + v.cell_step * F::from_canonical_u64(32) + F::from_canonical_u64(2 * i as u64)),
+                        fu(codes[2 * i] + F::from_canonical_u64(256) * codes[2 * i + 1]),
+                        fu(lambdas[2 * i]),
+                        fu(lambdas[2 * i + 1]),
+                    ]);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// The cell-result tuples a set of rows exports: `(W*row + col, lo, hi, skips)`.
+    fn result_tuples(ctx: &Ctx, rows: &[Row]) -> Vec<[u64; 4]> {
+        let w = F::from_canonical_usize(ctx.program.w);
+        let mut out = Vec::new();
+        for row in rows {
+            let v: &View = row.borrow();
+            if v.is_cell_final * (F::ONE - v.is_padding) != F::ZERO {
+                out.push([
+                    fu(v.out_row * w + v.out_col),
+                    fu(v.cell_result_f32_lo),
+                    fu(v.cell_result_f32_hi),
+                    fu(v.cell_skips),
+                ]);
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    fn big_contexts() -> Vec<&'static Ctx> {
+        contexts().iter().filter(|c| c.program.k >= 128).collect()
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // s1: the honest schedule; the last row; what the wrap binds
+    // ------------------------------------------------------------------------------------------
+    #[test]
+    fn s1_schedule_facts_on_honest_traces() {
+        let mut padded = 0;
+        for ctx in contexts() {
+            let n = ctx.rows.len();
+            let (rpc, cells) = (ctx.rpc(), ctx.cells());
+            let last: &View = ctx.rows[n - 1].borrow();
+            assert_eq!(last.is_cell_final, F::ONE, "{}", ctx.name);
+            padded += (n > cells * rpc) as usize;
+            // Exports: one tuple per live cell, keyed 0..cells, from cell-final rows only.
+            let tuples = result_tuples(ctx, &ctx.rows);
+            assert_eq!(tuples.len(), cells);
+            for (c, t) in tuples.iter().enumerate() {
+                assert_eq!(t[0], c as u64);
+            }
+            // Operand keys: every A pair key w times, every B pair key h times, nothing from phantom rows.
+            let ops = operand_multiset(&ctx.rows);
+            let (h, w, k) = (ctx.program.h, ctx.program.w, ctx.program.k);
+            assert_eq!(ops.len(), cells * rpc * 32);
+            let mut count: BTreeMap<u64, usize> = BTreeMap::new();
+            for t in &ops {
+                *count.entry(t[0]).or_default() += 1;
+            }
+            assert_eq!(count.len(), (h + w) * k / 2);
+            for (&key, &c) in &count {
+                assert_eq!(c, if key < (h * k) as u64 { w } else { h }, "{} key {key}", ctx.name);
+            }
+            // Phantom rows: no filter of the two main channels is on; every lookup they make is served.
+            for i in cells * rpc..n {
+                let v: &View = ctx.rows[i].borrow();
+                assert_eq!(v.is_padding, F::ONE);
+                assert_eq!(v.is_cell_final, F::ONE);
+                assert!(ctx.lookup_bad(&ctx.rows[i]).is_none());
+            }
+        }
+        assert!(padded >= 3, "padded traces present");
+        println!("S1 contexts {} (padded {padded})", contexts().len());
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // s2: schedule-carrying permutations (both channel multisets unchanged)
+    // ------------------------------------------------------------------------------------------
+    #[test]
+    fn s2_row_permutations_inside_and_across_cells() {
+        let mut rng = Rng(0x5EED_0003);
+        let mut stats: BTreeMap<String, BTreeMap<Verdict, u64>> = BTreeMap::new();
+        let mut wrong_words = 0u64;
+        let mut trials = 0u64;
+        let ctxs = big_contexts();
+        for round in 0..6000 {
+            let ctx = ctxs[round % ctxs.len()];
+            let rpc = ctx.rpc();
+            let cell = rng.below(ctx.cells() as u64) as usize;
+            let kind = round % 7;
+            let final_mode = (round / 7 % 2) as u8;
+            let mut src: Vec<(usize, usize)> = (0..rpc).map(|j| (cell, j)).collect();
+            let mut second: Option<(usize, Vec<(usize, usize)>)> = None;
+            let name = match kind {
+                0 => {
+                    let (x, y) = (rng.below(rpc as u64) as usize, rng.below(rpc as u64) as usize);
+                    src.swap(x, y);
+                    "swap two rows of a cell"
+                }
+                1 => {
+                    let x = rng.below(rpc as u64 - 1) as usize;
+                    src.swap(x, x + 1);
+                    "swap adjacent rows of a cell"
+                }
+                2 => {
+                    src.rotate_left(1 + rng.below(rpc as u64 - 1) as usize);
+                    "rotate the rows of a cell"
+                }
+                3 => {
+                    src.reverse();
+                    "reverse the rows of a cell"
+                }
+                4 => {
+                    let x = rng.below(rpc as u64) as usize;
+                    let y = rng.below(rpc as u64) as usize;
+                    src[x] = (cell, y);
+                    "repeat one row, drop another"
+                }
+                5 => {
+                    // Same step of two cells exchanged, coordinates and bases travelling with the rows.
+                    let other = (cell + 1 + rng.below(ctx.cells() as u64 - 1) as usize) % ctx.cells();
+                    let x = rng.below(rpc as u64) as usize;
+                    let mut src2: Vec<(usize, usize)> = (0..rpc).map(|j| (other, j)).collect();
+                    src[x] = (other, x);
+                    src2[x] = (cell, x);
+                    second = Some((other, src2));
+                    "exchange one step between two cells"
+                }
+                _ => {
+                    // Two whole cells exchanged with their coordinates (harmless if it were accepted).
+                    let other = (cell + 1 + rng.below(ctx.cells() as u64 - 1) as usize) % ctx.cells();
+                    let src2: Vec<(usize, usize)> = (0..rpc).map(|j| (cell, j)).collect();
+                    src = (0..rpc).map(|j| (other, j)).collect();
+                    second = Some((other, src2));
+                    "exchange two whole cells"
+                }
+            };
+            let mut new_rows = cell_map(ctx, cell, witness_cell_x(ctx, cell, &src, &[], final_mode, None));
+            let mut honest: Vec<Row> = ctx.honest_rows(cell).to_vec();
+            if let Some((other, src2)) = &second {
+                new_rows.extend(cell_map(
+                    ctx,
+                    *other,
+                    witness_cell_x(ctx, *other, src2, &[], final_mode, None),
+                ));
+                honest.extend_from_slice(ctx.honest_rows(*other));
+            }
+            let forged: Vec<Row> = new_rows.values().copied().collect();
+            let honest_sorted = {
+                let mut all: Vec<Row> = Vec::new();
+                for &i in new_rows.keys() {
+                    all.push(ctx.rows[i]);
+                }
+                all
+            };
+            if forged == honest_sorted {
+                continue;
+            }
+            trials += 1;
+            // Kind 4 changes the operand multiset; all others keep it (the CTL alone cannot see them).
+            let same_operands = operand_multiset(&forged) == operand_multiset(&honest_sorted);
+            assert_eq!(same_operands, kind != 4, "{name}");
+            let verdict = judge(ctx, &new_rows);
+            if result_tuples(ctx, &forged) != result_tuples(ctx, &honest_sorted) {
+                wrong_words += 1;
+            }
+            *stats
+                .entry(format!(
+                    "{name} / final {}",
+                    if final_mode == 0 { "travels" } else { "positional" }
+                ))
+                .or_default()
+                .entry(verdict)
+                .or_default() += 1;
+            assert!(
+                !verdict.accepted(),
+                "{name}: ctx '{}' cell {cell} src {src:?} accepted",
+                ctx.name
+            );
+            assert!(verdict.schedule, "{name}: not rejected by the schedule: {verdict:?}");
+        }
+        for (k, v) in &stats {
+            for (verdict, n) in v {
+                println!("S2 {k:<58} {n:>6} {verdict:?}");
+            }
+        }
+        println!("S2 effective trials {trials}, of which exported tuples differ from honest: {wrong_words}");
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // s3: cell length (fewer or more rows), flags, phantom rows
+    // ------------------------------------------------------------------------------------------
+    #[test]
+    fn s3_cell_boundaries_and_phantom_rows() {
+        let mut stats: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+        let mut harmless: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut rng = Rng(0x5EED_0033);
+        for ctx in contexts() {
+            let n = ctx.rows.len();
+            let (rpc, cells) = (ctx.rpc(), ctx.cells());
+            let live = rpc * cells;
+            let mut run = |name: &'static str, new_rows: BTreeMap<usize, Row>, may_accept: bool| {
+                if new_rows.iter().all(|(&i, r)| *r == ctx.rows[i]) {
+                    return;
+                }
+                let verdict = judge(ctx, &new_rows);
+                let e = stats.entry(name).or_default();
+                e.0 += 1;
+                if verdict.accepted() {
+                    e.1 += 1;
+                    assert!(may_accept, "{name}: ctx '{}' rows {:?} accepted", ctx.name, new_rows.keys());
+                    // Accepted variants must leave both main channels untouched.
+                    let mut all = ctx.rows.clone();
+                    for (&i, r) in &new_rows {
+                        all[i] = *r;
+                    }
+                    assert_eq!(operand_multiset(&all), operand_multiset(&ctx.rows), "{name}");
+                    assert_eq!(result_tuples(ctx, &all), result_tuples(ctx, &ctx.rows), "{name}");
+                    *harmless.entry(name).or_default() += 1;
+                }
+            };
+            for _ in 0..40 {
+                let cell = rng.below(cells as u64) as usize;
+                let base = cell * rpc;
+                if rpc >= 2 {
+                    // A cell closed early: the flag raised at a middle row, accumulator, census and count
+                    // reset after it, the step counter either restarting or running on.
+                    let j = rng.below(rpc as u64 - 1) as usize;
+                    for restart in [false, true] {
+                        let src: Vec<(usize, usize)> = (0..rpc).map(|x| (cell, x)).collect();
+                        let mut rows = ctx.honest_rows(cell).to_vec();
+                        {
+                            let v: &mut View = rows[j].borrow_mut();
+                            v.is_cell_final = F::ONE;
+                        }
+                        // Rebuild with the flag in place: witness_cell_x reads flags from honest rows, so
+                        // patch a private copy of the context rows instead.
+                        let _ = src;
+                        let mut acc_reset = rows.clone();
+                        // Re-witness the tail from a zero accumulator by borrowing another honest prefix:
+                        // rows j+1.. are recomputed with acc_in = 0 through the generator below.
+                        let tail = rewitness_tail(ctx, cell, j + 1, restart);
+                        for (x, r) in tail.into_iter().enumerate() {
+                            acc_reset[j + 1 + x] = r;
+                        }
+                        // Head: census and count of rows 0..=j recomputed as a cell of their own.
+                        let head = rewitness_head(ctx, cell, j);
+                        for (x, r) in head.into_iter().enumerate() {
+                            acc_reset[x] = r;
+                        }
+                        run(
+                            if restart {
+                                "cell closed early, step counter restarts"
+                            } else {
+                                "cell closed early, step counter runs on"
+                            },
+                            cell_map(ctx, cell, acc_reset),
+                            false,
+                        );
+                    }
+                    // The final flag suppressed on the last row of a cell (two cells merged).
+                    let mut row = ctx.rows[base + rpc - 1];
+                    {
+                        let v: &mut View = row.borrow_mut();
+                        v.is_cell_final = F::ZERO;
+                        v.cell_step_inv = F::ZERO;
+                    }
+                    run(
+                        "final flag suppressed on a cell's last row",
+                        BTreeMap::from([(base + rpc - 1, row)]),
+                        false,
+                    );
+                }
+                // Non-final row: arbitrary cell word (not exported).
+                if rpc >= 2 {
+                    let j = rng.below(rpc as u64 - 1) as usize;
+                    let mut row = ctx.rows[base + j];
+                    {
+                        let v: &mut View = row.borrow_mut();
+                        v.cell_result_f32_lo = F::from_canonical_u64(rng.below(1 << 16));
+                        v.cell_result_f32_hi = F::from_canonical_u64(rng.below(1 << 16));
+                    }
+                    run("cell word on a non-final row", BTreeMap::from([(base + j, row)]), true);
+                }
+            }
+            // Phantom rows.
+            for _ in 0..40 {
+                if n == live {
+                    break;
+                }
+                let i = live + rng.below((n - live) as u64) as usize;
+                let edit = |f: &dyn Fn(&mut View)| {
+                    let mut row = ctx.rows[i];
+                    f(row.borrow_mut());
+                    BTreeMap::from([(i, row)])
+                };
+                run("phantom row claims to be live", edit(&|v| v.is_padding = F::ZERO), false);
+                run("phantom row not cell-final", edit(&|v| v.is_cell_final = F::ZERO), false);
+                run(
+                    "phantom row with a skip flag",
+                    edit(&|v| {
+                        v.skip_flag[3] = F::ONE;
+                        v.cell_skips = F::ONE;
+                        v.cell_nonzero = F::ONE;
+                    }),
+                    false,
+                );
+                run(
+                    "phantom row with a skip count",
+                    edit(&|v| v.cell_skips = F::from_canonical_u64(5)),
+                    false,
+                );
+                run(
+                    "phantom row with an incoming accumulator",
+                    edit(&|v| {
+                        v.acc_in_exponent = F::from_canonical_u64(130);
+                        v.acc_in_significand = F::from_canonical_u64(1 << 23);
+                    }),
+                    false,
+                );
+                run(
+                    "phantom row with a live product",
+                    edit(&|v| {
+                        v.operand_codes_a[0] = F::from_canonical_u64(0x38);
+                        v.operand_codes_b[0] = F::from_canonical_u64(0x38);
+                        let (al, e, _, _, bn) = tensix_align_row(0x38, 0x38, 0);
+                        v.aligned_products[0] = fi(al as i128);
+                        v.product_exponents[0] = F::from_canonical_u64(e);
+                        v.product_binades[0] = F::from_canonical_u64(bn);
+                    }),
+                    false,
+                );
+                run(
+                    "phantom row with zero-product codes and lambdas",
+                    edit(&|v| {
+                        v.operand_codes_a[5] = F::from_canonical_u64(0x45);
+                        v.operand_codes_b[5] = F::from_canonical_u64(0x80);
+                        v.lambda_a[5] = F::from_canonical_u64(1 << 40);
+                    }),
+                    true,
+                );
+                run(
+                    "phantom row with a cell word",
+                    edit(&|v| v.cell_result_f32_hi = F::from_canonical_u64(0x4242)),
+                    true,
+                );
+                run(
+                    "phantom row with a census (E_CELL, grids, NZ; lambdas chosen to certify)",
+                    edit(&|v| {
+                        v.e_cell = F::from_canonical_u64(200);
+                        v.cell_nonzero = F::ONE;
+                        for l in 0..4 {
+                            v.lanes[l].grid = F::from_canonical_u64(200);
+                        }
+                        for x in 0..32 {
+                            v.lambda_a[x] = F::from_canonical_u64(40_000);
+                            v.lambda_b[x] = F::from_canonical_u64(40_000);
+                        }
+                    }),
+                    true,
+                );
+            }
+            // Boundary frames: last live row -> first phantom row, and the wrap.
+            if n > live {
+                let mut row = ctx.rows[live];
+                {
+                    let prev: &View = ctx.rows[live - 1].borrow();
+                    let (s, e, d) = (
+                        prev.steps[1].out_sign,
+                        prev.steps[1].out_exponent,
+                        prev.steps[1].out_significand,
+                    );
+                    let v: &mut View = row.borrow_mut();
+                    v.acc_in_sign = s;
+                    v.acc_in_exponent = e;
+                    v.acc_in_significand = d;
+                }
+                run(
+                    "first phantom row inherits the last cell's accumulator",
+                    BTreeMap::from([(live, row)]),
+                    false,
+                );
+            }
+            let mut row0 = ctx.rows[0];
+            {
+                let last: &View = ctx.rows[n - 1].borrow();
+                let e = last.e_cell;
+                let v: &mut View = row0.borrow_mut();
+                v.acc_in_exponent = F::from_canonical_u64(127);
+                v.acc_in_significand = F::from_canonical_u64(1 << 23);
+                let _ = e;
+            }
+            run("row 0 starts from a non-zero accumulator", BTreeMap::from([(0, row0)]), false);
+            let mut last = ctx.rows[n - 1];
+            {
+                let v: &mut View = last.borrow_mut();
+                v.is_cell_final = F::ZERO;
+                v.cell_step_inv = F::ZERO;
+            }
+            run("last trace row not cell-final", BTreeMap::from([(n - 1, last)]), false);
+        }
+        for (k, (tried, accepted)) in &stats {
+            println!("S3 {k:<72} tried {tried:>5} accepted {accepted:>5}");
+        }
+        for (k, n) in &harmless {
+            println!("S3 accepted with both channel multisets unchanged: {k} ({n})");
+        }
+    }
+
+    /// Rows `from..` of `cell` recomputed from a zero accumulator, with their own census and count;
+    /// `restart` makes the step counter (and the operand key with it) start again at 0.
+    fn rewitness_tail(ctx: &Ctx, cell: usize, from: usize, restart: bool) -> Vec<Row> {
+        let rpc = ctx.rpc();
+        let (a, b, la, lb) = ctx.cell_operands(cell);
+        let len = rpc - from;
+        let mut rows = vec![[F::ZERO; NUM_MATMUL_TENSIX_COLUMNS]; len];
+        let mut acc = Fp32Triple::ZERO;
+        let mut e_cell = 0u64;
+        let mut anchors = Vec::new();
+        for x in 0..len {
+            let j = if restart { x } else { from + x };
+            let mut view = View::default();
+            let (out, lanes, bin) = fill_row_arithmetic(&mut view, &a[j * 32..j * 32 + 32], &b[j * 32..j * 32 + 32], acc);
+            let honest: &View = ctx.rows[cell * rpc + from + x].borrow();
+            view.is_cell_final = honest.is_cell_final;
+            view.is_padding = honest.is_padding;
+            view.cell_step = F::from_canonical_usize(j);
+            view.cell_step_inv = (view.cell_step - F::from_canonical_usize(rpc - 1))
+                .try_inverse()
+                .unwrap_or(F::ZERO);
+            view.out_row = honest.out_row;
+            view.out_col = honest.out_col;
+            view.padding_onset_inv = honest.padding_onset_inv;
+            view.operand_index_base_a = honest.operand_index_base_a;
+            view.operand_index_base_b = honest.operand_index_base_b;
+            view.col_carry = honest.col_carry;
+            view.col_carry_inv = honest.col_carry_inv;
+            for i in 0..32 {
+                view.lambda_a[i] = F::from_canonical_u64(la[j * 32 + i]);
+                view.lambda_b[i] = F::from_canonical_u64(lb[j * 32 + i]);
+            }
+            if x == len - 1 {
+                let bits = out.to_bits() as u64;
+                view.cell_result_f32_lo = F::from_canonical_u64(bits & 0xFFFF);
+                view.cell_result_f32_hi = F::from_canonical_u64(bits >> 16);
+            }
+            acc = out;
+            e_cell = e_cell.max(bin);
+            anchors.push(lanes);
+            rows[x] = view.into();
+        }
+        census_pass(&mut rows, e_cell, &anchors);
+        rows
+    }
+
+    /// Rows `0..=to` of `cell` as a cell of their own: the word of the partial sum at row `to`.
+    fn rewitness_head(ctx: &Ctx, cell: usize, to: usize) -> Vec<Row> {
+        let rpc = ctx.rpc();
+        let mut rows: Vec<Row> = ctx.honest_rows(cell)[..=to].to_vec();
+        let mut e_cell = 0u64;
+        let mut anchors = Vec::new();
+        for row in rows.iter_mut() {
+            let v: &mut View = row.borrow_mut();
+            for i in 0..32 {
+                e_cell = e_cell.max(fu(v.product_binades[i]));
+            }
+            for s in 0..2 {
+                if v.steps[s].sum_is_zero == F::ZERO {
+                    e_cell = e_cell.max(fu(v.steps[s].out_exponent) + 12);
+                }
+            }
+            anchors.push(core::array::from_fn(|l| fu(v.lanes[l].anchor)));
+        }
+        {
+            let v: &mut View = rows[to].borrow_mut();
+            v.is_cell_final = F::ONE;
+            let st = &v.steps[1];
+            let word = if st.sum_is_zero == F::ONE {
+                0
+            } else {
+                (fu(st.out_sign) << 31) | (fu(st.out_exponent) << 23) | (fu(st.out_significand) - (1 << 23))
+            };
+            v.cell_result_f32_lo = F::from_canonical_u64(word & 0xFFFF);
+            v.cell_result_f32_hi = F::from_canonical_u64(word >> 16);
+        }
+        let _ = rpc;
+        census_pass(&mut rows, e_cell, &anchors);
+        rows
+    }
+
+    fn census_pass(rows: &mut [Row], e_cell: u64, anchors: &[[u64; 4]]) {
+        let mut skips = 0u64;
+        for (row, anchor) in rows.iter_mut().zip(anchors) {
+            let v: &mut View = row.borrow_mut();
+            v.e_cell = F::from_canonical_u64(e_cell);
+            v.cell_nonzero = F::from_bool(e_cell != 0);
+            for l in 0..4 {
+                let g = if e_cell == 0 {
+                    0
+                } else if anchor[l] == 0 {
+                    e_cell
+                } else {
+                    (anchor[l] + 128).max(e_cell)
+                };
+                v.lanes[l].grid = F::from_canonical_u64(g);
+                for i in 8 * l..8 * l + 8 {
+                    let lam = fu(v.lambda_a[i]) + fu(v.lambda_b[i]);
+                    let skip = g != 0 && lam < 128 * g + 45952;
+                    v.skip_flag[i] = F::from_bool(skip);
+                    skips += skip as u64;
+                }
+            }
+            v.cell_skips = F::from_canonical_u64(skips);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // m1: two-row and three-row repaired cheats (k >= 128)
+    // ------------------------------------------------------------------------------------------
+    fn attempt_multi(ctx: &Ctx, cell: usize, ovs: &[Ov], tally: &mut Tally, what: &str) -> bool {
+        let src: Vec<(usize, usize)> = (0..ctx.rpc()).map(|j| (cell, j)).collect();
+        let rows = witness_cell_x(ctx, cell, &src, ovs, 0, None);
+        tally.tried += 1;
+        if rows == ctx.honest_rows(cell) {
+            tally.noop += 1;
+            return false;
+        }
+        if ctx.check_cell(cell, ovs[0].row, &rows).is_err() {
+            tally.rejected += 1;
+            return false;
+        }
+        tally.accepted += 1;
+        let (word, skips) = exports(&rows);
+        let (honest_word, honest_skips) = exports(ctx.honest_rows(cell));
+        assert!(
+            word == honest_word && skips >= honest_skips,
+            "{what}: ctx '{}' cell {cell}: accepted export {word:08x}/{skips} vs honest {honest_word:08x}/{honest_skips}; {ovs:?}",
+            ctx.name
+        );
+        assert_benign(ctx, cell, &rows, what);
+        true
+    }
+
+    fn distinct_rows(rng: &mut Rng, rpc: usize, count: usize, adjacent: bool) -> Vec<usize> {
+        if adjacent {
+            let first = rng.below((rpc - count + 1) as u64) as usize;
+            return (first..first + count).collect();
+        }
+        let mut rows: Vec<usize> = Vec::new();
+        while rows.len() < count {
+            let r = rng.below(rpc as u64) as usize;
+            if !rows.contains(&r) {
+                rows.push(r);
+            }
+        }
+        rows.sort_unstable();
+        rows
+    }
+
+    fn m1(random_per_count: usize, targeted: usize) {
+        let ctxs = big_contexts();
+        assert!(ctxs.iter().all(|c| c.rpc() >= 4));
+        let mut rng = Rng(0x7E_2026_1208);
+        let mut stats: BTreeMap<String, Tally> = BTreeMap::new();
+        let mut effective_rows: BTreeMap<usize, u64> = BTreeMap::new();
+        for count in [2usize, 3] {
+            let mut tally = Tally::default();
+            for n in 0..random_per_count {
+                let ctx = ctxs[rng.below(ctxs.len() as u64) as usize];
+                let cell = rng.below(ctx.cells() as u64) as usize;
+                let rows = distinct_rows(&mut rng, ctx.rpc(), count, n % 2 == 0);
+                let ovs: Vec<Ov> = rows
+                    .iter()
+                    .map(|&r| {
+                        let mut ov = Ov::at(r);
+                        for _ in 0..1 + rng.below(2) {
+                            apply_kind(rng.below(NUM_KINDS as u64) as usize, &mut ov, &mut rng);
+                        }
+                        ov
+                    })
+                    .collect();
+                // Count trials in which every cheated row really differs from the honest row.
+                let src: Vec<(usize, usize)> = (0..ctx.rpc()).map(|j| (cell, j)).collect();
+                let forged = witness_cell_x(ctx, cell, &src, &ovs, 0, None);
+                let differing = rows.iter().filter(|&&r| forged[r] != ctx.honest_rows(cell)[r]).count();
+                *effective_rows.entry(10 * count + differing).or_default() += 1;
+                attempt_multi(ctx, cell, &ovs, &mut tally, "random multi-row cheat");
+            }
+            stats.insert(format!("random kinds at {count} rows"), tally);
+        }
+        // Targeted compensations across rows.
+        let names = [
+            "T01 out significand +d at row j, acc_in -d at row j+1",
+            "T02 out exponent +d at row j, acc_in -d at row j+1",
+            "T03 out sign flipped at row j, acc_in sign restored at row j+1",
+            "T04 step-1 lane term +d at row j, step-0 acc term -+d at row j+1",
+            "T05 acc_in +d at row j, acc_in -d at row j+1 (two breaks of the chain)",
+            "T06 E_CELL lowered on a run of rows",
+            "T07 E_CELL lowered on every row but the one that needs it (three rows)",
+            "T08 cell_skips -1 at row j, +1 at row j' (dip hidden before the export)",
+            "T09 skip flags cleared at row j, count restored at row j'",
+            "T10 skip flag cleared at two rows (count follows the flags)",
+            "T11 cell_nonzero = 0 on a run of rows, their flags cleared",
+            "T12 grids lowered on two rows",
+            "T13 step-1 zero flag flipped at row j, acc_in forced at row j+1",
+            "T14 step-1 round_up flipped at row j, acc_in -+1 at row j+1",
+            "T15 carry flipped at row j, acc_in exponent -+1 at row j+1",
+            "T16 width +-1 at row j step 1, X -+1 at row j+1 step 0",
+            "T17 anchor +d in the last lane of row j, anchor -d in the first lane of row j+1",
+            "T18 acc term at row j step 1 rounded otherwise, lane term at row j+1 step 0 compensating",
+        ];
+        for (kind, name) in names.iter().enumerate() {
+            let mut tally = Tally::default();
+            for _ in 0..targeted {
+                let ctx = ctxs[rng.below(ctxs.len() as u64) as usize];
+                let cell = rng.below(ctx.cells() as u64) as usize;
+                let rpc = ctx.rpc();
+                let j = rng.below(rpc as u64 - 2) as usize;
+                let d = (1 + rng.below(3) as i128) * if rng.coin() { 1 } else { -1 };
+                let (mut a, mut b, mut c) = (Ov::at(j), Ov::at(j + 1), Ov::at(j + 2));
+                let mut three = false;
+                match kind {
+                    0 => {
+                        a.out_sig_delta[1] = d;
+                        b.acc_in_delta[2] = -d;
+                    }
+                    1 => {
+                        a.out_exp_delta[1] = d;
+                        b.acc_in_delta[1] = -d;
+                    }
+                    2 => {
+                        a.out_sign_flip[1] = true;
+                        let honest: &View = ctx.rows[cell * rpc + j + 1].borrow();
+                        b.acc_in_delta[0] = if honest.acc_in_sign == F::ONE { 1 } else { -1 };
+                    }
+                    3 => {
+                        a.terms[2 + rng.below(2) as usize].y_delta = d;
+                        b.terms[4].y_delta = if rng.coin() { d } else { -d };
+                    }
+                    4 => {
+                        let comp = rng.below(3) as usize;
+                        a.acc_in_delta[comp] = d;
+                        b.acc_in_delta[comp] = -d;
+                    }
+                    5 => {
+                        a.e_cell_row_delta = -1;
+                        b.e_cell_row_delta = -1;
+                        if rng.coin() {
+                            c.e_cell_row_delta = -1;
+                            three = true;
+                        }
+                    }
+                    6 => {
+                        a.e_cell_delta = -1;
+                        b.e_cell_row_delta = 1;
+                        c.e_cell_row_delta = 0;
+                        three = true;
+                    }
+                    7 => {
+                        a.cell_skips_delta = -1;
+                        if rng.coin() {
+                            b.cell_skips_delta = 1;
+                        } else {
+                            c.cell_skips_delta = 1;
+                            three = true;
+                        }
+                    }
+                    8 => {
+                        a.skip_clear_all = true;
+                        b.cell_skips_delta = 1 + rng.below(8) as i128;
+                    }
+                    9 => {
+                        a.skip_clear = Some(rng.below(32) as usize);
+                        b.skip_clear = Some(rng.below(32) as usize);
+                        if rng.coin() {
+                            c.skip_clear_all = true;
+                            three = true;
+                        }
+                    }
+                    10 => {
+                        a.nz_set = Some(false);
+                        a.skip_clear_all = true;
+                        b.nz_set = Some(false);
+                        b.skip_clear_all = true;
+                    }
+                    11 => {
+                        a.grid_delta = [-1 - rng.below(3) as i128; 4];
+                        b.grid_delta[rng.below(4) as usize] = -1;
+                    }
+                    12 => {
+                        a.z_flip[1] = true;
+                        b.acc_in_delta[rng.below(3) as usize] = d;
+                    }
+                    13 => {
+                        a.ru_flip[1] = true;
+                        b.acc_in_delta[2] = if rng.coin() { 1 } else { -1 };
+                    }
+                    14 => {
+                        a.c_flip[1] = true;
+                        b.acc_in_delta[1] = if rng.coin() { 1 } else { -1 };
+                    }
+                    15 => {
+                        let e = if rng.coin() { 1 } else { -1 };
+                        a.width_delta[1] = e;
+                        b.x_delta[0] = -e;
+                    }
+                    16 => {
+                        a.anchor_delta[3] = d;
+                        b.anchor_delta[0] = -d;
+                    }
+                    _ => {
+                        a.terms[5].y_mode = 1 + rng.below(6) as u8;
+                        b.terms[rng.below(2) as usize].y_delta = d;
+                    }
+                }
+                let ovs = if three { vec![a, b, c] } else { vec![a, b] };
+                attempt_multi(ctx, cell, &ovs, &mut tally, name);
+            }
+            stats.insert((*name).to_owned(), tally);
+        }
+        print_tallies("M1", &stats);
+        for (k, n) in &effective_rows {
+            println!(
+                "M1 random trials with {} cheated rows, {} of them differing from honest: {n}",
+                k / 10,
+                k % 10
+            );
+        }
+    }
+
+    #[test]
+    fn m1_multi_row_cheats_quick() {
+        m1(4_000, 300);
+    }
+
+    #[test]
+    #[ignore = "heavy: 2 x 150,000 random and 18 x 6,000 targeted multi-row trials"]
+    fn m1_multi_row_cheats_full() {
+        m1(150_000, 6_000);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // t2: forgeries in which every row is valid on its own and only one transition is broken
+    // ------------------------------------------------------------------------------------------
+    /// Frames `(i, i+1)` touching the replaced rows that fail, and whether any row check fails.
+    fn failing_frames(ctx: &Ctx, new_rows: &BTreeMap<usize, Row>) -> (Vec<usize>, bool) {
+        let n = ctx.rows.len();
+        let get = |i: usize| -> &Row { new_rows.get(&i).unwrap_or(&ctx.rows[i]) };
+        let mut frames = BTreeSet::new();
+        let mut row_bad = false;
+        for (&i, r) in new_rows {
+            row_bad |= ctx.lookup_bad(r).is_some() || ctx.operand_bad(r);
+            frames.insert(i);
+            frames.insert((i + n - 1) % n);
+        }
+        (
+            frames
+                .into_iter()
+                .filter(|&i| ctx.frame_bad(i, get(i), get((i + 1) % n)))
+                .collect(),
+            row_bad,
+        )
+    }
+
+    fn triple_of(v: &View) -> [i128; 3] {
+        [
+            fu(v.acc_in_sign) as i128,
+            fu(v.acc_in_exponent) as i128,
+            fu(v.acc_in_significand) as i128,
+        ]
+    }
+
+    #[test]
+    fn t2_transition_only_forgeries() {
+        let ctxs = big_contexts();
+        let mut rng = Rng(0x7272_0002);
+        // name -> (tried, effective, rejected by exactly the one boundary frame, export changed)
+        let mut stats: BTreeMap<&'static str, [u64; 4]> = BTreeMap::new();
+        for round in 0..40_000usize {
+            let ctx = ctxs[rng.below(ctxs.len() as u64) as usize];
+            let rpc = ctx.rpc();
+            let cell = rng.below(ctx.cells() as u64) as usize;
+            let base = cell * rpc;
+            let j = 1 + rng.below(rpc as u64 - 1) as usize;
+            let honest_cell = ctx.honest_rows(cell);
+            let src: Vec<(usize, usize)> = (0..rpc).map(|x| (cell, x)).collect();
+            let kind = round % 4;
+            let (name, rows): (&'static str, Vec<Row>) = match kind {
+                0 | 1 => {
+                    let own = triple_of(honest_cell[j].borrow());
+                    let target = if kind == 0 {
+                        [0, 0, 0]
+                    } else {
+                        let other = (cell + 1 + rng.below(ctx.cells() as u64 - 1) as usize) % ctx.cells();
+                        triple_of(ctx.rows[other * rpc + j].borrow())
+                    };
+                    let mut ov = Ov::at(j);
+                    for c in 0..3 {
+                        ov.acc_in_delta[c] = target[c] - own[c];
+                    }
+                    (
+                        if kind == 0 {
+                            "accumulator restarted from +0 at row j (earlier rows dropped from the sum)"
+                        } else {
+                            "accumulator at row j taken from another cell"
+                        },
+                        witness_cell_x(ctx, cell, &src, &[ov], 0, None),
+                    )
+                }
+                2 => {
+                    // E_CELL per part: rows < j and rows >= j each use the maximum of their own part.
+                    let mut rows = honest_cell.to_vec();
+                    let mut prefix_skips = 0;
+                    for (lo, hi) in [(0, j), (j, rpc)] {
+                        let mut e_cell = 0u64;
+                        let mut anchors = Vec::new();
+                        for row in &rows[lo..hi] {
+                            let v: &View = row.borrow();
+                            for i in 0..32 {
+                                e_cell = e_cell.max(fu(v.product_binades[i]));
+                            }
+                            for s in 0..2 {
+                                if v.steps[s].sum_is_zero == F::ZERO {
+                                    e_cell = e_cell.max(fu(v.steps[s].out_exponent) + 12);
+                                }
+                            }
+                            anchors.push(core::array::from_fn(|l| fu(v.lanes[l].anchor)));
+                        }
+                        census_pass(&mut rows[lo..hi], e_cell, &anchors);
+                        if lo == 0 {
+                            let v: &View = rows[j - 1].borrow();
+                            prefix_skips = fu(v.cell_skips);
+                        } else {
+                            for row in &mut rows[lo..hi] {
+                                let v: &mut View = row.borrow_mut();
+                                v.cell_skips += F::from_canonical_u64(prefix_skips);
+                            }
+                        }
+                    }
+                    ("E_CELL constant on rows < j and on rows >= j, each its own maximum", rows)
+                }
+                _ => {
+                    let mut rows = honest_cell.to_vec();
+                    let prefix = {
+                        let v: &View = rows[j - 1].borrow();
+                        v.cell_skips
+                    };
+                    for row in &mut rows[j..] {
+                        let v: &mut View = row.borrow_mut();
+                        v.cell_skips -= prefix;
+                    }
+                    ("skip count restarted at row j (earlier skips dropped)", rows)
+                }
+            };
+            let e = stats.entry(name).or_default();
+            e[0] += 1;
+            if rows == honest_cell {
+                continue;
+            }
+            e[1] += 1;
+            let export_changed = exports(&rows) != exports(honest_cell);
+            let (frames, row_bad) = failing_frames(ctx, &cell_map(ctx, cell, rows));
+            assert!(!row_bad, "{name}: a row check fails, the forgery is not transition-only");
+            assert_eq!(frames, vec![base + j - 1], "{name}: ctx '{}' cell {cell} row {j}", ctx.name);
+            e[2] += 1;
+            e[3] += export_changed as u64;
+        }
+        for (k, v) in &stats {
+            println!(
+                "T2 {k:<78} tried {:>6} effective {:>6} rejected by the one frame (j-1, j) only {:>6} export would change {:>6}",
+                v[0], v[1], v[2], v[3]
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // q4: what the integrated CTL assembly registers
+    // ------------------------------------------------------------------------------------------
+    #[test]
+    fn q4_no_lookup_is_dropped_by_the_ctl_assembly() {
+        for device in [Device::H100, Device::B200, Device::Tensix] {
+            let scale = ScaleProgram::new_for_device(4, 4, 2048, 32, device);
+            let tables = lut_tables(device);
+            let inventories = lut_inventories::<F>(device, &scale);
+            let mut total = 0usize;
+            for (table, lookups) in &inventories {
+                for (n, l) in lookups.iter().enumerate() {
+                    assert!(
+                        tables.contains(&l.table),
+                        "{device:?}: lookup {n} of {table:?} targets {:?}, which has no channel: it would be dropped",
+                        l.table
+                    );
+                }
+                total += lookups.len();
+            }
+            let matmul = &inventories[Table::Matmul as usize].1;
+            println!(
+                "Q4 {device:?}: {} LUT tables, {total} lookup instances registered, Matmul {}",
+                tables.len(),
+                matmul.len()
+            );
+            if device == Device::Tensix {
+                // The registered inventory is the one the row checks of this file use.
+                let own = matmul_tensix_lut_lookups::<F>();
+                assert_eq!(matmul.len(), own.len());
+                assert_eq!(matmul.len(), 154);
+                for t in TENSIX_MATMUL_LUT_TABLES {
+                    assert!(tables.contains(&t));
+                }
+                let used: BTreeSet<String> = matmul.iter().map(|l| format!("{:?}", l.table)).collect();
+                let want: BTreeSet<String> = TENSIX_MATMUL_LUT_TABLES.iter().map(|t| format!("{t:?}")).collect();
+                assert_eq!(used, want);
+            }
+            let ctls = all_cross_table_lookups::<F>(device, &scale);
+            println!("Q4 {device:?}: {} cross-table lookups", ctls.len());
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // n1: the verifier's native replay against the AIR's model and the transcription (rank 32 too)
+    // ------------------------------------------------------------------------------------------
+    #[test]
+    fn n1_native_replay_equals_air_model() {
+        use crate::v4::api::utils::Tensix;
+        let mut rng = Rng(0xA11CE);
+        let mut checked = 0u64;
+        for (k, cells) in [(32usize, 60_000usize), (64, 8_000), (128, 4_000), (1024, 200)] {
+            for n in 0..cells {
+                let fam = n % 12;
+                let a = family_row(fam, k, 0, &mut rng);
+                let b = family_row((fam + n / 12) % 12, k, 1, &mut rng);
+                let native = Tensix::cell(&a, &b).unwrap();
+                let air = cell_bits(&a, &b);
+                let (transcription, _) = spec::cell(&a, &b);
+                assert_eq!(native, air, "k {k} cell {n}");
+                assert_eq!(native, transcription, "k {k} cell {n}");
+                checked += 1;
+            }
+        }
+        // The rank-32 noise path the verifier calls.
+        let (m, n, r) = (16usize, 64usize, 32usize);
+        let a: Vec<u8> = (0..m).flat_map(|_| family_row(1, r, 0, &mut rng)).collect();
+        let b: Vec<u8> = (0..n).flat_map(|_| family_row(1, r, 1, &mut rng)).collect();
+        let out = Device::Tensix.matmul_fp8_parallel(&a, &b, m, n, r).unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                assert_eq!(
+                    out[i * n + j].to_bits(),
+                    cell_bits(&a[i * r..(i + 1) * r], &b[j * r..(j + 1) * r])
+                );
+            }
+        }
+        // NaN codes are rejected by the native replay.
+        let mut bad = vec![0x38u8; 32];
+        bad[7] = 0x7F;
+        assert!(Tensix::cell(&bad, &[0x38u8; 32]).is_err());
+        assert!(Device::Tensix.matmul_fp8_parallel(&bad, &[0x38u8; 32], 1, 1, 32).is_err());
+        println!("N1 cells compared {checked}, rank-32 outputs {}", m * n);
+    }
 }
