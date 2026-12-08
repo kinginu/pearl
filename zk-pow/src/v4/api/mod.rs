@@ -13,6 +13,8 @@ pub mod primitives;
 pub mod proof_utils;
 pub mod public_params;
 pub mod quantization;
+#[cfg(test)]
+mod tensix_tests;
 pub mod transcript;
 pub mod utils;
 pub mod verify;
