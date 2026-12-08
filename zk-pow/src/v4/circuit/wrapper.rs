@@ -270,6 +270,7 @@ impl Fp8WrapperCircuits {
         let universal = match system.device() {
             Device::H100 => compile_verifier!(NUM_H100_ALL_TABLES),
             Device::B200 => compile_verifier!(NUM_B200_ALL_TABLES),
+            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
         }?;
 
         // The public-input layout (see the module docs): table public inputs, the degree

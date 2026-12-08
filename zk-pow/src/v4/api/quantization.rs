@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn scale_constants_double_rounding_is_exact() {
-        for device in [Device::H100, Device::B200] {
+        for device in Device::ALL_PLAIN {
             let quant = Fp8E4M3Quant::new(device);
             for r in 1..=4096usize {
                 assert_eq!(
@@ -450,6 +450,7 @@ mod tests {
         for (device, expected_noise_bits, expected_alpha, expected_beta, expected_code) in [
             (Device::H100, 1161306112u32, 17002u16, 15269u16, 105u8),
             (Device::B200, 1161306624u32, 17082u16, 15236u16, 109u8),
+            (Device::Tensix, 1161289728u32, 17002u16, 15269u16, 105u8),
         ] {
             let quant = Fp8E4M3Quant::new(device);
             let noise_bits = device.matmul_fp8(&e, &f, None, 1, 1, 32).unwrap()[0].to_bits();

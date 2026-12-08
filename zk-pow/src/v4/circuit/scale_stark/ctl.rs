@@ -538,6 +538,9 @@ pub fn scale_lut_lookups<F: Field>(program: &ScaleProgram) -> Vec<LutLookup<F>> 
     let threshold_table = match program.device {
         crate::v4::api::public_params::Device::H100 => LutTable::DownscaleThresholdH100,
         crate::v4::api::public_params::Device::B200 => LutTable::DownscaleThreshold,
+        crate::v4::api::public_params::Device::Tensix => {
+            unimplemented!("{}", crate::v4::api::public_params::Device::TENSIX_STARK_PENDING)
+        }
     };
     lookups.push(LutLookup {
         table: threshold_table,

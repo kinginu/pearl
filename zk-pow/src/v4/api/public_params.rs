@@ -153,17 +153,32 @@ impl TryFrom<u8> for Quant {
 pub enum Device {
     H100 = 0,
     B200 = 1,
+    /// Tenstorrent Blackhole Tensix matrix unit. Plaintext verification only:
+    /// the STARK backend has no arm for it yet.
+    Tensix = 4,
 }
 
 impl Device {
+    /// Devices with a complete STARK backend (verifier cache, CTL tables, prover).
     pub const ALL: [Self; 2] = [Self::H100, Self::B200];
+
+    /// Devices whose plain proofs verify; a superset of [`Self::ALL`].
+    pub const ALL_PLAIN: [Self; 3] = [Self::H100, Self::B200, Self::Tensix];
+
+    /// Panic text of the circuit arms a Tensix STARK backend has to replace.
+    pub(crate) const TENSIX_STARK_PENDING: &'static str = "Device::Tensix has no STARK backend yet; only its plain proofs verify";
+
+    /// Whether proofs for this device can be proven and verified in zero knowledge.
+    pub const fn has_stark_backend(self) -> bool {
+        !matches!(self, Self::Tensix)
+    }
 
     /// Base-two logarithm of the protocol noise-to-signal ratio used by
     /// quantization, jackpot-policy thresholds, and their matching AIR
     /// encodings.
     pub const fn lg2_delta(self) -> i32 {
         match self {
-            Self::H100 => 0,
+            Self::H100 | Self::Tensix => 0,
             Self::B200 => -1,
         }
     }
@@ -176,11 +191,13 @@ impl Device {
 
     /// Number of fractional bits retained below this device's FP8
     /// accumulation-window anchor. The unpredictability policy and AIR use it
-    /// to decide which summands hardware can drop.
+    /// to decide which summands hardware can drop. The Tensix anchor is the
+    /// largest exponent sum of one 8-product lane, not a magnitude binade.
     pub const fn fp8_window_bits(self) -> u32 {
         match self {
             Self::H100 => 13,
             Self::B200 => 25,
+            Self::Tensix => 10,
         }
     }
 
@@ -203,7 +220,7 @@ impl Device {
     /// applied below `SMALL_RMS_THRESHOLD`.
     pub const fn downscale_g(self) -> (f32, f32) {
         match self {
-            Self::H100 => (0.105, 0.105),
+            Self::H100 | Self::Tensix => (0.105, 0.105),
             Self::B200 => (0.08, 0.1),
         }
     }
@@ -217,6 +234,7 @@ impl TryFrom<u8> for Device {
         match value {
             0 => Ok(Device::H100),
             1 => Ok(Device::B200),
+            4 => Ok(Device::Tensix),
             other => bail!("unsupported Device discriminant: {other}"),
         }
     }
@@ -1488,6 +1506,13 @@ mod tests {
         assert_eq!(Device::try_from(0u8).unwrap(), Device::H100);
         assert!(Device::try_from(2u8).is_err());
         assert_eq!(Device::try_from(1u8).unwrap(), Device::B200);
+        assert_eq!(Device::try_from(4u8).unwrap(), Device::Tensix);
+        for value in (0..=u8::MAX).filter(|value| ![0, 1, 4].contains(value)) {
+            assert!(Device::try_from(value).is_err(), "{value}");
+        }
+        for device in Device::ALL_PLAIN {
+            assert_eq!(Device::try_from(device as u8).unwrap(), device);
+        }
         assert!(HashId::try_from(4u8).is_err());
         assert_eq!(HashId::from_chunk_len(128), Some(HashId::Blake3Chunk128));
         assert_eq!(HashId::from_chunk_len(256), Some(HashId::Blake3Chunk256));
@@ -1531,7 +1556,7 @@ mod tests {
 
     #[test]
     fn wire_roundtrip_and_truncation_reject() {
-        for device in [Device::H100, Device::B200] {
+        for device in Device::ALL_PLAIN {
             let mut dense = dense_params();
             dense.job.common.device = device;
             let mut moe = moe_params();

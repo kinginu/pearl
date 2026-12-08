@@ -3638,6 +3638,7 @@ mod tests {
             let polys = match device {
                 Device::H100 => padded_polys(device, 96),
                 Device::B200 => padded_polys(device, 1056),
+                Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
             };
             let m = &INPUT_QUANT_COL_MAP;
             let lookups = input_quant_lut_lookups::<F>(device);

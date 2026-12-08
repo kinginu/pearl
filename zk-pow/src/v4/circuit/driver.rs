@@ -277,6 +277,7 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulBackend<F, D> {
         match device {
             Device::H100 => Self::H100(MatmulStarkH100::new(h, w, k)),
             Device::B200 => Self::B200(MatmulStarkB200::new(h, w, k)),
+            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
         }
     }
 
@@ -938,6 +939,7 @@ impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
         match self.device() {
             Device::H100 => prove!(NUM_H100_ALL_TABLES),
             Device::B200 => prove!(NUM_B200_ALL_TABLES),
+            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
         }
     }
 
@@ -999,6 +1001,7 @@ impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
         match self.device() {
             Device::H100 => verify!(NUM_H100_ALL_TABLES),
             Device::B200 => verify!(NUM_B200_ALL_TABLES),
+            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
         }
     }
 }
@@ -1267,6 +1270,7 @@ mod tests {
             let target = match device {
                 Device::H100 => compile_verifier!(NUM_H100_ALL_TABLES),
                 Device::B200 => compile_verifier!(NUM_B200_ALL_TABLES),
+                Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
             }
             .expect("one consensus circuit must support the entire device envelope");
             let proof = &target.proof_with_pis.proof;

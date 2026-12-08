@@ -92,6 +92,7 @@ impl Table {
             Self::Matmul => match device {
                 Device::H100 => NUM_MATMUL_H100_KNOWN_COLUMNS,
                 Device::B200 => NUM_MATMUL_B200_KNOWN_COLUMNS,
+                Device::Tensix => panic!("{}", Device::TENSIX_STARK_PENDING),
             },
             Self::XorFold => NUM_XOR_FOLD_KNOWN_COLUMNS,
             Self::Coefficient => NUM_COEFFICIENT_KNOWN_COLUMNS,
@@ -116,6 +117,7 @@ pub const fn num_all_tables(device: Device) -> usize {
     match device {
         Device::H100 => NUM_H100_ALL_TABLES,
         Device::B200 => NUM_B200_ALL_TABLES,
+        Device::Tensix => panic!("{}", Device::TENSIX_STARK_PENDING),
     }
 }
 
@@ -124,6 +126,7 @@ const fn lut_for_device(device: Device, h100: LutTable, b200: LutTable) -> LutTa
     match device {
         Device::H100 => h100,
         Device::B200 => b200,
+        Device::Tensix => panic!("{}", Device::TENSIX_STARK_PENDING),
     }
 }
 
@@ -194,6 +197,7 @@ pub fn all_cross_table_lookups<F: Field>(device: Device, scale: &ScaleProgram) -
     let (operand_codes, cell_results) = match device {
         Device::H100 => (ctl_operand_codes_looking_matmul(), ctl_cell_results_looked_matmul()),
         Device::B200 => (ctl_operand_codes_looking_matmul_b200(), ctl_cell_results_looked_matmul_b200()),
+        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
     };
     let mut ctls = vec![
         CrossTableLookup::new(ctl_int8_bytes_looking_blake3(), ctl_int8_bytes_looked_input_quant()),
@@ -225,6 +229,7 @@ pub(crate) fn lut_inventories<F: Field>(device: Device, scale: &ScaleProgram) ->
     let matmul_luts = match device {
         Device::H100 => matmul_lut_lookups(),
         Device::B200 => matmul_b200_lut_lookups(),
+        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
     };
     [
         (Table::Blake3, blake3_lut_lookups()),

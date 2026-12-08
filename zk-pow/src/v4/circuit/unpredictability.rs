@@ -373,7 +373,8 @@ pub fn grid_exponent(device: Device, z: f64, m: f64) -> u64 {
     )
 }
 
-/// Integer-only counterpart of [`grid_exponent`] for exact replay binades.
+/// Integer-only counterpart of [`grid_exponent`] for exact replay binades. For Tensix,
+/// `z` is the lane's largest exponent sum rather than a magnitude binade.
 pub fn grid_exponent_from_binades(device: Device, z: Option<i32>, m: Option<i32>) -> u64 {
     let encode = |q: i64| {
         let encoded = q + GRID_EXPONENT_BIAS;
@@ -822,7 +823,7 @@ mod gaussian_tests {
             let (factor, denominator_bits): (u64, u64) = match (device, encoding) {
                 (Device::B200, 269) => (13421773, 27),
                 (Device::B200, _) => (5368709, 26),
-                (Device::H100, _) => (14092861, 27),
+                (Device::H100 | Device::Tensix, _) => (14092861, 27),
             };
             let product = norm * factor;
             let shift = u64::from(64 - product.leading_zeros() - 24);
@@ -850,7 +851,11 @@ mod gaussian_tests {
                 upper
             }
         };
-        for (device, coefficient_range) in [(Device::B200, 6476..=7285), (Device::H100, 4200..=4800)] {
+        for (device, coefficient_range) in [
+            (Device::B200, 6476..=7285),
+            (Device::H100, 4200..=4800),
+            (Device::Tensix, 4200..=4800),
+        ] {
             let base_encoding = 256 + device.sigma_encoding_offset();
             for norm in 32768..65536 {
                 let mut large = None;

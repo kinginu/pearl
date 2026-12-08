@@ -19,6 +19,16 @@ use crate::v4::api::{
 /// `header.nbits`, using the immediate parent as ancestor. CPU-only; use easy
 /// targets, since the search has no attempt limit or cancellation.
 pub fn mine(header: &IncompleteBlockHeader, parent: &BlockHeader, device: Device) -> Result<PlainProofV4> {
+    mine_with_rng(header, parent, device, &mut rand::rng())
+}
+
+/// [`mine`] with the caller's generator, so tests can pin the mined proof.
+pub fn mine_with_rng(
+    header: &IncompleteBlockHeader,
+    parent: &BlockHeader,
+    device: Device,
+    rng: &mut impl RngCore,
+) -> Result<PlainProofV4> {
     const ROWS: usize = 16;
     const K: usize = 1024;
     ensure!(header.prev_block == parent.block_hash(), "V4 mining parent does not connect");
@@ -62,7 +72,6 @@ pub fn mine(header: &IncompleteBlockHeader, parent: &BlockHeader, device: Device
         a: plane(&scales, keys.a)?,
         b: plane(&scales, keys.b)?,
     };
-    let mut rng = rand::rng();
     loop {
         let mut values = |key| {
             let mut bytes = vec![0; ROWS * K];
@@ -101,7 +110,7 @@ mod tests {
             nbits: 0x1e0fffff, // About one quarter of 16x16x1024 tickets win.
             ..Default::default()
         };
-        for device in Device::ALL {
+        for device in Device::ALL_PLAIN {
             let proof = mine(&header, &parent, device).unwrap();
             assert_eq!(proof.job.common.device, device);
             verify_plain_proof(&header, &proof, None).unwrap();

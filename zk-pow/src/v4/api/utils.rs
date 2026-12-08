@@ -40,6 +40,7 @@ impl Device {
         match self {
             Self::H100 => H100 {}.matmul_fp8(a, b, acc, m, n, k),
             Self::B200 => B200 {}.matmul_fp8(a, b, acc, m, n, k),
+            Self::Tensix => Tensix {}.matmul_fp8(a, b, acc, m, n, k),
         }
     }
 
@@ -624,6 +625,302 @@ impl H100 {
     }
 }
 
+/// Tenstorrent Blackhole Tensix matrix unit, one `MVMUL` step per 16 products: an integer
+/// port of the vendor's `LaneSumOfProducts` / `LanePairResult` (phase 0, BF16 operands, FP32 `Dst`).
+pub struct Tensix {}
+
+/// Products per Tensix lane: the census window and the lane-anchor granularity.
+pub const TENSIX_LANE_PRODUCTS: usize = 8;
+/// Products per Tensix step: two lanes folded into the FP32 accumulator at once.
+pub const TENSIX_STEP_PRODUCTS: usize = 2 * TENSIX_LANE_PRODUCTS;
+
+/// A `Src` datum of the matrix unit: BF16 sign, biased exponent and the 10-bit
+/// mantissa field. Zero exactly when `exp == 0`.
+#[derive(Clone, Copy)]
+struct TensixOperand {
+    sign: bool,
+    exp: u32,
+    man: u32,
+}
+
+impl TensixOperand {
+    /// Exact BF16 view of an E4M3 code: subnormals are normalised, both zeros are zero.
+    /// The two NaN codes are given no value; callers reject them first.
+    const fn from_e4m3(code: u8) -> Self {
+        let sign = code >> 7 != 0;
+        let (e, m) = (((code >> 3) & 0xF) as u32, (code & 7) as u32);
+        let (exp, man7) = if e != 0 {
+            (e + 120, m << 4)
+        } else if m == 0 {
+            (0, 0)
+        } else {
+            let p = m.ilog2();
+            (118 + p, (m - (1 << p)) << (7 - p))
+        };
+        Self {
+            sign,
+            exp,
+            man: man7 << 3,
+        }
+    }
+
+    const fn is_zero(self) -> bool {
+        self.exp == 0
+    }
+
+    /// Phase-0 `SrcA` multiplier input: the implicit one and mantissa bits 9..6.
+    const fn srca_bits(self) -> i64 {
+        (0x10 | (self.man >> 6)) as i64
+    }
+
+    /// Phase-0 `SrcB` multiplier input: the implicit one and mantissa bits 9..4.
+    const fn srcb_bits(self) -> i64 {
+        (0x40 | (self.man >> 4)) as i64
+    }
+}
+
+static TENSIX_OPERANDS: [TensixOperand; 256] = {
+    let mut operands = [TensixOperand::from_e4m3(0); 256];
+    let mut code = 0;
+    while code < 256 {
+        operands[code] = TensixOperand::from_e4m3(code as u8);
+        code += 1;
+    }
+    operands
+};
+
+/// One lane of eight products after alignment to its largest exponent sum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TensixLane {
+    /// Biased lane exponent `M_L + 127`; zero for a lane without a live product.
+    pub exp: i64,
+    /// Signed sum of the aligned products, in units of `2^(exp - 127 - 10)`.
+    pub sum: i64,
+    /// `M_L`: the largest unbiased exponent sum over the live products, the census anchor.
+    pub anchor: Option<i32>,
+    /// Binade of the largest exact product magnitude in the lane.
+    pub product_binade: Option<i32>,
+}
+
+/// Exact exponents consumed by the Tensix jackpot census for one cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensixPolicyExponents {
+    /// One `M_L` per 8-product lane in `k` order; `None` for a lane without a live product.
+    pub lane_anchors: Vec<Option<i32>>,
+    /// Cell-wide `e(M)` over every exact product and the FP32 accumulator after every step.
+    pub m_cell: Option<i32>,
+}
+
+fn ensure_tensix_codes(codes: &[u8]) -> Result<()> {
+    ensure!(
+        codes.iter().all(|&code| code & 0x7F != 0x7F),
+        "Tensix replay rejects the E4M3 NaN codes 0x7F and 0xFF"
+    );
+    Ok(())
+}
+
+/// `x / 2^n` rounded to nearest, ties towards positive infinity.
+fn tensix_shift_round(x: i64, n: i64) -> i64 {
+    if n == 0 { x } else { (x + (1i64 << (n - 1))) >> n }
+}
+
+impl Tensix {
+    /// The lane of `a[..8]` (a row of the left operand, on `SrcB`) and `b[..8]` (a row of
+    /// the right operand, on `SrcA`). The codes must not be NaN codes.
+    fn lane_unchecked(a: &[u8], b: &[u8]) -> TensixLane {
+        debug_assert!(a.len() == TENSIX_LANE_PRODUCTS && b.len() == TENSIX_LANE_PRODUCTS);
+        let mut exp_sum = [0i64; TENSIX_LANE_PRODUCTS];
+        let mut product = [0i64; TENSIX_LANE_PRODUCTS];
+        let mut negative = [false; TENSIX_LANE_PRODUCTS];
+        let mut max_exp_sum = 0i64;
+        let mut product_binade = None;
+        for i in 0..TENSIX_LANE_PRODUCTS {
+            let (src_b, src_a) = (TENSIX_OPERANDS[a[i] as usize], TENSIX_OPERANDS[b[i] as usize]);
+            negative[i] = src_a.sign != src_b.sign;
+            if src_a.is_zero() || src_b.is_zero() {
+                continue;
+            }
+            exp_sum[i] = i64::from(src_a.exp + src_b.exp);
+            product[i] = src_a.srca_bits() * src_b.srcb_bits();
+            max_exp_sum = max_exp_sum.max(exp_sum[i]);
+            // The product is `product * 2^(exp_sum - 254 - 10)` with `product` in [2^10, 2^12).
+            let binade = (exp_sum[i] - 254 + i64::from(product[i] >= 1 << 11)) as i32;
+            product_binade = product_binade.max(Some(binade));
+        }
+        let mut sum = 0i64;
+        for i in 0..TENSIX_LANE_PRODUCTS {
+            let shift = max_exp_sum - exp_sum[i];
+            let aligned = if shift >= 16 {
+                0
+            } else {
+                (((product[i] << 1) >> shift) + 1) >> 1
+            };
+            sum += if negative[i] { -aligned } else { aligned };
+        }
+        let exp = (max_exp_sum - 127) & 0x3FF;
+        if exp == 0 || exp >= 512 {
+            return TensixLane {
+                exp: 0,
+                sum: 0,
+                anchor: None,
+                product_binade: None,
+            };
+        }
+        TensixLane {
+            exp,
+            sum,
+            anchor: Some((max_exp_sum - 254) as i32),
+            product_binade,
+        }
+    }
+
+    /// One lane of eight products; see [`TensixLane`]. Rejects NaN codes.
+    pub fn lane(a: &[u8], b: &[u8]) -> Result<TensixLane> {
+        ensure!(
+            a.len() == TENSIX_LANE_PRODUCTS && b.len() == TENSIX_LANE_PRODUCTS,
+            "a Tensix lane holds {TENSIX_LANE_PRODUCTS} products"
+        );
+        ensure_tensix_codes(a)?;
+        ensure_tensix_codes(b)?;
+        Ok(Self::lane_unchecked(a, b))
+    }
+
+    /// Adds two lanes to the FP32 `Dst` datum with one rounding to FP32 (nearest, ties
+    /// away from zero); returns the new bit pattern. Every zero result is `+0`.
+    pub fn lane_pair_result(lane0: TensixLane, lane1: TensixLane, dst_bits: u32) -> u32 {
+        let d_exp = i64::from((dst_bits >> 23) & 0xFF);
+        let dst_zero = d_exp == 0;
+        let dst_negative = !dst_zero && dst_bits >> 31 != 0;
+        let dst_man = if dst_zero {
+            0
+        } else {
+            0x80_0000 | i64::from(dst_bits & 0x7F_FFFF)
+        };
+
+        let exp = lane0.exp.max(lane1.exp).max(d_exp);
+        let mut acc = tensix_shift_round(lane0.sum << 13, (exp - lane0.exp).min(31));
+        acc += tensix_shift_round(lane1.sum << 13, (exp - lane1.exp).min(31));
+        let dst_term = tensix_shift_round(dst_man, (exp - d_exp).min(31));
+        acc += if dst_negative { -dst_term } else { dst_term };
+
+        let sign = u32::from(acc < 0);
+        let mag = acc.unsigned_abs();
+        if exp == 0 || mag == 0 {
+            return 0;
+        }
+        let top = i64::from(mag.ilog2());
+        let mut result_exp = exp + top - 23;
+        let normalized = mag << (28 - top);
+        let mut rounded = (normalized >> 5) + ((normalized >> 4) & 1);
+        if rounded >> 24 != 0 {
+            rounded >>= 1;
+            result_exp += 1;
+        }
+        let man = (rounded & 0x7F_FFFF) as u32;
+        if result_exp <= 0 {
+            0
+        } else if result_exp >= 255 {
+            (sign << 31) | (255 << 23)
+        } else {
+            (sign << 31) | ((result_exp as u32) << 23) | man
+        }
+    }
+
+    fn step_unchecked(acc_bits: u32, a: &[u8], b: &[u8]) -> (u32, [TensixLane; 2]) {
+        let lanes = [
+            Self::lane_unchecked(&a[..TENSIX_LANE_PRODUCTS], &b[..TENSIX_LANE_PRODUCTS]),
+            Self::lane_unchecked(&a[TENSIX_LANE_PRODUCTS..], &b[TENSIX_LANE_PRODUCTS..]),
+        ];
+        (Self::lane_pair_result(lanes[0], lanes[1], acc_bits), lanes)
+    }
+
+    /// One `MVMUL` output datum: the FP32 accumulator `acc_bits` plus the 16 products of
+    /// `a` and `b` (products 0-7 in lane 0, 8-15 in lane 1). Rejects NaN codes.
+    pub fn step(acc_bits: u32, a: &[u8], b: &[u8]) -> Result<u32> {
+        ensure!(
+            a.len() == TENSIX_STEP_PRODUCTS && b.len() == TENSIX_STEP_PRODUCTS,
+            "a Tensix step consumes {TENSIX_STEP_PRODUCTS} products"
+        );
+        ensure_tensix_codes(a)?;
+        ensure_tensix_codes(b)?;
+        Ok(Self::step_unchecked(acc_bits, a, b).0)
+    }
+
+    /// FP32 bits of one output cell: the accumulator starts at `+0` and takes one step
+    /// per 16 products in ascending order. `k` must be a positive multiple of 32.
+    pub fn cell(a: &[u8], b: &[u8]) -> Result<u32> {
+        ensure!(a.len() == b.len(), "Tensix cell operands must have equal length");
+        Ok(Tensix {}.matmul_fp8(a, b, None, 1, 1, a.len())?[0].to_bits())
+    }
+
+    /// Full Tensix replay of `a @ b^T` from a `+0` accumulator.
+    pub(crate) fn matmul_fp8(&self, a: &[u8], b: &[u8], acc: Option<&[f32]>, m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
+        ensure!(acc.is_none(), "Tensix replay does not accept a carry-in");
+        Ok(self.matmul_fp8_replay(a, b, m, n, k, false)?.0)
+    }
+
+    /// Full replay plus the exact lane anchors and cell magnitude used by the jackpot census.
+    pub fn matmul_fp8_policy_replay(
+        &self,
+        a: &[u8],
+        b: &[u8],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(Vec<f32>, Vec<TensixPolicyExponents>)> {
+        self.matmul_fp8_replay(a, b, m, n, k, true)
+    }
+
+    fn matmul_fp8_replay(
+        &self,
+        a: &[u8],
+        b: &[u8],
+        m: usize,
+        n: usize,
+        k: usize,
+        record_policy: bool,
+    ) -> Result<(Vec<f32>, Vec<TensixPolicyExponents>)> {
+        ensure!(
+            k > 0 && k.is_multiple_of(MMA_GROUP_PRODUCTS),
+            "Tensix replay requires positive k divisible by 32"
+        );
+        ensure!(a.len() == m * k);
+        ensure!(b.len() == n * k);
+        ensure_tensix_codes(a)?;
+        ensure_tensix_codes(b)?;
+
+        let mut out = vec![0.0f32; m * n];
+        let mut policy = Vec::with_capacity(if record_policy { m * n } else { 0 });
+        for i in 0..m {
+            let a_row = &a[i * k..(i + 1) * k];
+            for j in 0..n {
+                let b_row = &b[j * k..(j + 1) * k];
+                let mut acc = 0u32;
+                let mut m_cell = None;
+                let mut lane_anchors = Vec::with_capacity(if record_policy { k / TENSIX_LANE_PRODUCTS } else { 0 });
+                for (a_step, b_step) in a_row.chunks(TENSIX_STEP_PRODUCTS).zip(b_row.chunks(TENSIX_STEP_PRODUCTS)) {
+                    let (next, lanes) = Self::step_unchecked(acc, a_step, b_step);
+                    acc = next;
+                    let value = f32::from_bits(acc);
+                    ensure!(value.is_finite(), "Tensix replay overflowed FP32");
+                    if record_policy {
+                        for lane in lanes {
+                            lane_anchors.push(lane.anchor);
+                            m_cell = m_cell.max(lane.product_binade);
+                        }
+                        m_cell = m_cell.max(finite_f32_binade(value));
+                    }
+                }
+                out[i * n + j] = f32::from_bits(acc);
+                if record_policy {
+                    policy.push(TensixPolicyExponents { lane_anchors, m_cell });
+                }
+            }
+        }
+        Ok((out, policy))
+    }
+}
+
 /// Folds sixteen consecutive equal-sized chunks of the compact row-major output
 /// tile: `lane_indices[j]` lists lane `j`'s flat indices in fold order (the
 /// [`lane_assignment`](crate::v4::api::layout::lane_assignment)). Each f32 word
@@ -698,7 +995,7 @@ mod tests {
         for (i, code) in b[32..64].iter_mut().enumerate() {
             *code = if i % 2 == 0 { 0x38 } else { 0xb8 };
         }
-        for device in Device::ALL {
+        for device in Device::ALL_PLAIN {
             let expected: Vec<u32> = device
                 .matmul_fp8(&a, &b, None, m, n, MMA_GROUP_PRODUCTS)
                 .unwrap()
@@ -720,7 +1017,7 @@ mod tests {
             .flat_map(|code| std::iter::repeat_n(code, MMA_GROUP_PRODUCTS))
             .collect();
         let rows = uniform_rows.len() / MMA_GROUP_PRODUCTS;
-        for device in Device::ALL {
+        for device in Device::ALL_PLAIN {
             let expected: Vec<u32> = device
                 .matmul_fp8(&uniform_rows, &uniform_rows, None, rows, rows, MMA_GROUP_PRODUCTS)
                 .unwrap()
@@ -755,7 +1052,7 @@ mod tests {
             for (m, n) in [(3, 1025), (0, 0), (0, 1), (1, 0)] {
                 let a = codes(m * rank);
                 let b = codes(n * rank);
-                for device in Device::ALL {
+                for device in Device::ALL_PLAIN {
                     let actual = device.matmul_fp8_parallel(&a, &b, m, n, rank);
                     match device.matmul_fp8(&a, &b, None, m, n, rank) {
                         Ok(values) => {

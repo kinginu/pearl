@@ -29,6 +29,8 @@
 //!    lower bound on `64*(log2(S) + 508)`.
 //!    With `e(x)=floor(log2|x|)`, `W=13` on H100 and `W=25` on B200, set
 //!    `q=max(e(Z)-W,e(M)-18)` and `E_GRID=q+157`, omitting zero magnitudes.
+//!    Tensix replaces `e(Z)` by `M_L`, the largest exponent sum over the live
+//!    products of the summand's 8-product lane, with `W=10`.
 //!    The exact consensus rule is `lambda_A + lambda_B < 128*E_GRID + 45952`.
 //!    When both magnitudes are zero, `E_GRID=0` and no summands are skipped.
 //! 4. **Noise coverage.** Every row `i`
@@ -50,7 +52,7 @@ use crate::v4::api::dtype::{bf16_to_f32, f32_to_fp8_e4m3, fp8_e4m3_to_f32};
 use crate::v4::api::layout::{JACKPOT_ENTRIES, lane_assignment};
 use crate::v4::api::public_params::Device;
 use crate::v4::api::quantization::BuiltRows;
-use crate::v4::api::utils::{B200, H100, RMS_THRESHOLD, downscale_g, xor_fold_extract};
+use crate::v4::api::utils::{B200, H100, RMS_THRESHOLD, TENSIX_LANE_PRODUCTS, Tensix, downscale_g, xor_fold_extract};
 use crate::v4::circuit::unpredictability::{budget, grid_exponent, grid_exponent_from_binades, lambda, skip};
 use anyhow::{Result, ensure};
 
@@ -127,7 +129,7 @@ impl JackpotPolicy {
     ///
     /// `a` / `b` are the tile's two sides; `h` / `w` commit the tile's shape.
     /// The committed device's bit-exact FP8
-    /// datapath ([`H100`] or [`B200`]) supplies the magnitudes for check 3.
+    /// datapath ([`H100`], [`B200`] or [`Tensix`]) supplies the magnitudes for check 3.
     pub(crate) fn evaluate(
         &self,
         a: &OperandStrip,
@@ -284,11 +286,17 @@ impl JackpotPolicy {
         Ok(Some(acc))
     }
 
-    fn census_counts(&self, a: &OperandStrip, b: &OperandStrip, k: usize, h: usize, w: usize) -> Result<(Vec<f32>, u64)> {
-        // Exact decodes of the noised FP8 codes (fp8 -> fp32 is exact).
-        let a_prime: Vec<f32> = a.built.noised_part.iter().map(|&c| fp8_e4m3_to_f32(c)).collect();
-        let b_prime: Vec<f32> = b.built.noised_part.iter().map(|&c| fp8_e4m3_to_f32(c)).collect();
+    /// Summands sharing one census grid: `E_GRID` is constant over each run of this
+    /// many consecutive summands of a cell.
+    pub(crate) const fn census_window_terms(&self, k: usize) -> usize {
+        match self.device {
+            Device::H100 => 128,
+            Device::B200 => k,
+            Device::Tensix => TENSIX_LANE_PRODUCTS,
+        }
+    }
 
+    fn census_counts(&self, a: &OperandStrip, b: &OperandStrip, k: usize, h: usize, w: usize) -> Result<(Vec<f32>, u64)> {
         // Check 3's per-element integer summand scores — the same lambda values the ZK
         // InputQuant table commits and the Matmul lanes consume.
         let lambda_of = |side: &OperandStrip| -> Vec<u64> {
@@ -301,7 +309,38 @@ impl JackpotPolicy {
         let a_lambda = lambda_of(a);
         let b_lambda = lambda_of(b);
 
-        let (acc, grids): (Vec<f32>, Vec<Vec<u64>>) = match self.device {
+        let (acc, grids) = self.census_grids(a, b, k, h, w)?;
+
+        let window_terms = self.census_window_terms(k);
+        let mut skippable: u64 = 0;
+        for i in 0..h {
+            for j in 0..w {
+                for (window, &e_grid) in grids[i * w + j].iter().enumerate() {
+                    let start = window * window_terms;
+                    let end = (start + window_terms).min(k);
+                    for u in start..end {
+                        if skip(a_lambda[i * k + u], b_lambda[j * k + u], e_grid) {
+                            skippable += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((acc, skippable))
+    }
+
+    /// The device replay of `A' @ B'.T` (row-major) and, per cell, one `E_GRID` per census
+    /// window ([`Self::census_window_terms`] summands each, in `k` order).
+    pub(crate) fn census_grids(
+        &self,
+        a: &OperandStrip,
+        b: &OperandStrip,
+        k: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<(Vec<f32>, Vec<Vec<u64>>)> {
+        Ok(match self.device {
             Device::H100 => {
                 let (acc, magnitudes) = H100 {}.matmul_fp8_policy_replay(&a.built.noised_part, &b.built.noised_part, h, w, k)?;
                 let grids = magnitudes
@@ -316,6 +355,9 @@ impl JackpotPolicy {
                 (acc, grids)
             }
             Device::B200 => {
+                // Exact decodes of the noised FP8 codes (fp8 -> fp32 is exact).
+                let a_prime: Vec<f32> = a.built.noised_part.iter().map(|&c| fp8_e4m3_to_f32(c)).collect();
+                let b_prime: Vec<f32> = b.built.noised_part.iter().map(|&c| fp8_e4m3_to_f32(c)).collect();
                 let partials = B200 {}.matmul_fp8_partials(&a.built.noised_part, &b.built.noised_part, h, w, k)?;
                 let mut acc = Vec::with_capacity(h * w);
                 let mut grids = Vec::with_capacity(h * w);
@@ -334,25 +376,21 @@ impl JackpotPolicy {
                 }
                 (acc, grids)
             }
-        };
-
-        let mut skippable: u64 = 0;
-        for i in 0..h {
-            for j in 0..w {
-                let window_terms = if self.device == Device::H100 { 128 } else { k };
-                for (window, &e_grid) in grids[i * w + j].iter().enumerate() {
-                    let start = window * window_terms;
-                    let end = (start + window_terms).min(k);
-                    for u in start..end {
-                        if skip(a_lambda[i * k + u], b_lambda[j * k + u], e_grid) {
-                            skippable += 1;
-                        }
-                    }
-                }
+            Device::Tensix => {
+                let (acc, exponents) = Tensix {}.matmul_fp8_policy_replay(&a.built.noised_part, &b.built.noised_part, h, w, k)?;
+                // The lane anchor is an exponent sum, not the binade of the largest product.
+                let grids = exponents
+                    .into_iter()
+                    .map(|cell| {
+                        cell.lane_anchors
+                            .into_iter()
+                            .map(|anchor| grid_exponent_from_binades(Device::Tensix, anchor, cell.m_cell))
+                            .collect()
+                    })
+                    .collect();
+                (acc, grids)
             }
-        }
-
-        Ok((acc, skippable))
+        })
     }
 
     fn coverage_stats(&self, side: &OperandStrip, k: usize, threshold: u64) -> (usize, u64) {
@@ -502,7 +540,7 @@ mod tests {
 
     #[test]
     fn sigma_floor_is_correct_for_every_device() {
-        for device in [Device::H100, Device::B200] {
+        for device in Device::ALL_PLAIN {
             assert_eq!(JackpotPolicy::for_device(device).rms_min_a, 4.0);
             assert_eq!(JackpotPolicy::for_device(device).rms_min_b, 8.0);
         }

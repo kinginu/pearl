@@ -593,6 +593,7 @@ pub(crate) fn build_fixture_from_job(header: IncompleteBlockHeader, proof: Plain
             }
             (MatmulRows::B200(rows), pis.to_vec())
         }
+        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
     };
 
     // ---- XorFoldStark: fold Matmul's cell results into the 16 lottery lanes — the
@@ -802,6 +803,7 @@ fn check_job_balances_every_ctl_channel(fx: Fp8Fixture) {
     let matmul_lookups = match fx.scale.device {
         Device::H100 => matmul_lut_lookups::<F>(),
         Device::B200 => matmul_b200_lut_lookups::<F>(),
+        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
     };
     checker
         .check_trace(&matmul_lookups, &traces[3], &fx.public_inputs[3], "Matmul")
@@ -823,6 +825,7 @@ fn check_job_balances_every_ctl_channel(fx: Fp8Fixture) {
     let matmul_table = match fx.scale.device {
         Device::H100 => LutTable::ProdAlign15,
         Device::B200 => LutTable::B200Align,
+        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
     };
     assert_eq!(mults.table_total(matmul_table), (32 * fx.mat_rows.len()) as u64);
 

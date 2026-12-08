@@ -98,6 +98,7 @@ pub(super) fn regenerate_go_fixture() {
         let (header, mut plain) = match device {
             Device::H100 => fixture_job_k32(),
             Device::B200 => fixture_job(),
+            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
         };
         plain.job.common.device = device;
         let (public_data, proof_data) = prover.prove(&header, &plain).expect("wrapped proving must succeed");
