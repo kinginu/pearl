@@ -17,6 +17,7 @@ use crate::common::IncompleteBlockHeader;
 /// The proof carries its own `ancestor_header` (σ_d) in the job and the headers
 /// linking it to `block_header` (σ̂) in `ancestor_chain`; the verifier
 /// authenticates σ_d by hash-walking that chain from σ̂'s `prev_block`.
+/// A proof for a device without a shipped verifier setup is rejected (`verify_plain_share`).
 #[pyfunction]
 #[pyo3(signature = (block_header, plain_proof, nbits_override=None))]
 pub fn verify_plain_proof_v4(
@@ -24,7 +25,7 @@ pub fn verify_plain_proof_v4(
     plain_proof: PlainProofV4,
     nbits_override: Option<u32>,
 ) -> PyResult<(bool, String)> {
-    match fp8_verify::verify_plain_proof(&block_header, &plain_proof, nbits_override) {
+    match fp8_verify::verify_plain_share(&block_header, &plain_proof, nbits_override) {
         Ok(()) => Ok((true, "Mining solution verified successfully".into())),
         Err(e) => Ok((false, e.to_string())),
     }

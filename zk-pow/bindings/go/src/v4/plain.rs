@@ -15,6 +15,7 @@ use crate::common::{catch_panic, set_error_msg};
 /// not part of the statement). The proof's ancestor `σ_d` is authenticated by hash-walking the
 /// proof's own `ancestor_chain` from the header's `prev_block`. The jackpot difficulty is checked
 /// against `nbits_override` (0 = the header's own nbits). No plonky2.
+/// A proof for a device without a shipped verifier setup is rejected (`verify_plain_share`).
 /// Returns 0 = accepted, 1 = rejected, 2 = bad input / panic; the reason is written to `error_msg_out`.
 ///
 /// # Warning
@@ -50,7 +51,7 @@ pub unsafe extern "C" fn verify_plain_proof_v4_ffi(
             Err(e) => return (1, format!("deserialize: {e:#}")),
         };
         let nover = if nbits_override == 0 { None } else { Some(nbits_override) };
-        match fp8_verify::verify_plain_proof(&header, &pp, nover) {
+        match fp8_verify::verify_plain_share(&header, &pp, nover) {
             Ok(()) => (0, "accepted".to_string()),
             Err(e) => (1, format!("rejected: {e:#}")),
         }
@@ -94,5 +95,40 @@ mod tests {
         let code = unsafe { verify_plain_proof_v4_ffi(header.as_ptr(), garbage.as_ptr(), garbage.len(), 0, err.as_mut_ptr()) };
         assert_eq!(code, 1, "{}", err_str(&err));
         assert!(err_str(&err).contains("deserialize"), "{}", err_str(&err));
+    }
+
+    /// A share for a device without a shipped setup is rejected here, although the library
+    /// verifier accepts the same proof; a cached device's share is accepted.
+    #[test]
+    fn verify_plain_proof_v4_ffi_rejects_devices_without_a_setup() {
+        use zk_pow::v4::api::mine::mine;
+        use zk_pow::v4::api::primitives::BlockHeader;
+        use zk_pow::v4::api::public_params::Device;
+
+        let parent = BlockHeader::default();
+        let header = Fp8BlockHeader {
+            prev_block: parent.block_hash(),
+            nbits: 0x1e00ffff,
+            ..Default::default()
+        };
+        let header_bytes = header.to_bytes();
+        let mut err = [0 as c_char; ERROR_MSG_MAX_SIZE];
+        for device in [Device::Tensix, Device::B200] {
+            let proof = mine(&header, &parent, device).unwrap();
+            fp8_verify::verify_plain_proof(&header, &proof, None).unwrap();
+            let bytes = proof.to_bytes().unwrap();
+            let code =
+                unsafe { verify_plain_proof_v4_ffi(header_bytes.as_ptr(), bytes.as_ptr(), bytes.len(), 0, err.as_mut_ptr()) };
+            if Device::ALL.contains(&device) {
+                assert_eq!(code, 0, "{}", err_str(&err));
+            } else {
+                assert_eq!(code, 1, "{}", err_str(&err));
+                assert!(
+                    err_str(&err).contains("Tensix has no setup in the shipped verifier cache"),
+                    "{}",
+                    err_str(&err)
+                );
+            }
+        }
     }
 }

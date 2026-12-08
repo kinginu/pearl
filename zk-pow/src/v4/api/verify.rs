@@ -7,6 +7,7 @@ use crate::v4::api::{
     prequant::{BLOCK_SIZE, PrequantOperand, exact_norms, open_prequant},
     primitives::IncompleteBlockHeader,
     proof_utils::check_jackpot_difficulty,
+    public_params::Device,
     quantization::Fp8E4M3Quant,
     transcript::compute_jackpot_ticket,
 };
@@ -75,6 +76,7 @@ fn prepare_policy_inputs(
 /// Verifies a v4 FP8 plain proof under the whitepaper-fixed jackpot policy for
 /// the statement's committed device. The proof's `σ_d` is authenticated against
 /// `proposed_header` through its own [`PlainProofV4::ancestor_chain`].
+/// Accepts every implemented device; share validation goes through [`verify_plain_share`].
 pub fn verify_plain_proof(
     proposed_header: &IncompleteBlockHeader,
     plain_proof: &PlainProofV4,
@@ -100,6 +102,21 @@ pub fn verify_plain_proof(
 
     // The plain difficulty condition on the proven ticket digest.
     check_jackpot_difficulty(&ticket.jackpot, nbits, public_params.h(), public_params.w(), k as u32)
+}
+
+/// [`verify_plain_proof`] for pool shares: a device without a shipped verifier setup
+/// ([`Device::ALL`]) is rejected, since its block could not be verified.
+pub fn verify_plain_share(
+    proposed_header: &IncompleteBlockHeader,
+    plain_proof: &PlainProofV4,
+    nbits_override: Option<u32>,
+) -> Result<()> {
+    let device = plain_proof.job.common.device;
+    ensure!(
+        Device::ALL.contains(&device),
+        "{device:?} has no setup in the shipped verifier cache"
+    );
+    verify_plain_proof(proposed_header, plain_proof, nbits_override)
 }
 
 /// Evaluates every jackpot policy check (including the unpredictable-summand

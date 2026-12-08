@@ -17,7 +17,7 @@ use crate::v4::api::primitives::{BlockHeader, Hash256, IncompleteBlockHeader};
 use crate::v4::api::public_params::Device;
 use crate::v4::api::quantization::Fp8E4M3Quant;
 use crate::v4::api::utils::{TENSIX_LANE_PRODUCTS, Tensix, TensixPolicyExponents};
-use crate::v4::api::verify::verify_plain_proof;
+use crate::v4::api::verify::{verify_plain_proof, verify_plain_share};
 use crate::v4::api::zk::{Fp8Job, Fp8VerifierCache, sample_dense_statement_for_device};
 use crate::v4::circuit::unpredictability::{budget, grid_exponent_from_binades};
 
@@ -680,6 +680,30 @@ fn plain_proof_verifies_only_under_the_committed_device() {
             verify_plain_proof(&header, &proof, None).is_err(),
             "Tensix accepted a {device:?} proof"
         );
+    }
+}
+
+/// Share validation accepts only devices with a shipped verifier setup; the library verifier
+/// still accepts every implemented device's proof.
+#[test]
+fn plain_shares_require_a_shipped_verifier_setup() {
+    let parent = BlockHeader::default();
+    let header = IncompleteBlockHeader {
+        prev_block: parent.block_hash(),
+        nbits: 0x1e00ffff,
+        ..Default::default()
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(0x5A4E);
+    for device in Device::ALL_PLAIN {
+        let proof = mine_with_rng(&header, &parent, device, &mut rng).unwrap();
+        verify_plain_proof(&header, &proof, None).unwrap();
+        let share = verify_plain_share(&header, &proof, None);
+        if Device::ALL.contains(&device) {
+            share.unwrap();
+        } else {
+            let error = share.expect_err("a device without a setup is not a share").to_string();
+            assert_eq!(error, format!("{device:?} has no setup in the shipped verifier cache"));
+        }
     }
 }
 
