@@ -5,8 +5,8 @@
 //! standalone proof covers the arithmetic constraints only; lookup-borne facts are checked
 //! here against the native table mirrors of `super::tests`.
 //!
-//! The `#[ignore]` tests are measurements, driven by `TENSIX_PROVE_SHAPE=h,w,k` and
-//! `TENSIX_PROVE_DEVICE=tensix|b200|h100`.
+//! The `#[ignore]` tests are measurements, driven by `TENSIX_PROVE_SHAPE=h,w,k`,
+//! `TENSIX_PROVE_DEVICE=tensix|b200|h100` and `TENSIX_PROVE_TRACE_ONLY` (skip the proof).
 
 use std::time::Instant;
 
@@ -623,6 +623,10 @@ fn shape_from_env() -> (usize, usize, usize) {
 fn measure<T: Stark<F, D>>(device: &str, shape: (usize, usize, usize), stark: T, trace: Trace, pis: &[F], trace_s: f64) {
     let (h, w, k) = shape;
     let (rows, columns) = (trace[0].len(), trace.len());
+    if std::env::var("TENSIX_PROVE_TRACE_ONLY").is_ok() {
+        println!("MEASURE device={device} h={h} w={w} k={k} rows={rows} columns={columns} trace_s={trace_s:.3} (trace only)");
+        return;
+    }
     let stark = Standalone(stark);
     let start = Instant::now();
     let proof = prove_alone(&stark, trace, pis).expect("proving");
@@ -630,7 +634,10 @@ fn measure<T: Stark<F, D>>(device: &str, shape: (usize, usize, usize), stark: T,
     let start = Instant::now();
     verify_alone(&stark, &proof, pis).expect("verification");
     let verify_s = start.elapsed().as_secs_f64();
-    let proof_bytes = bincode::serialize(&proof).expect("proof serialises").len();
+    // Serde refuses the batching nonce: size the rest and add the nonce's 8 bytes.
+    let mut sized = proof.clone();
+    let nonce_bytes = sized.proof.opening_proof.batching_pow_witness.take().map_or(0, |_| 8);
+    let proof_bytes = bincode::serialize(&sized).expect("proof serialises").len() + nonce_bytes;
     println!(
         "MEASURE device={device} h={h} w={w} k={k} live_rows={} rows={rows} degree_bits={} columns={columns} \
          trace_s={trace_s:.3} prove_s={prove_s:.3} verify_s={verify_s:.4} proof_bytes={proof_bytes}",
@@ -693,13 +700,17 @@ fn standalone_proof_measurement() {
 }
 
 /// An honest trace of the chosen shape: replay, census, every constraint, every lookup.
+/// `TENSIX_PROVE_FAMILY` (0..7, default 0) selects the operand family of the random tiles.
 #[test]
 #[ignore = "scale check; set TENSIX_PROVE_SHAPE"]
 fn large_trace_is_honest() {
     let (h, w, k) = shape_from_env();
+    let family: usize = std::env::var("TENSIX_PROVE_FAMILY").map_or(0, |f| f.parse().expect("family index"));
+    assert!(family < FAMILIES);
     let program = S::new(h, w, k);
-    let a = codes(h * k, 0x5EED_000A, reference::byte_realistic);
-    let b = codes(w * k, 0x5EED_000B, reference::byte_realistic);
+    let mut rng = SplitMix64(0x5EED_000A + family as u64);
+    let a: Vec<u8> = (0..h * k).map(|_| family_byte(family, rng.next())).collect();
+    let b: Vec<u8> = (0..w * k).map(|_| family_byte(family, rng.next())).collect();
     let start = Instant::now();
     let TensixWitness { columns, fill, .. } = witness_for(&program, &a, &b, true);
     let fill_s = start.elapsed().as_secs_f64();
@@ -707,7 +718,7 @@ fn large_trace_is_honest() {
     let trace = polys(columns);
     let rows = trace[0].len();
     println!(
-        "SCALE h={h} w={w} k={k} rows={rows} fill_with_counts_s={fill_s:.3} lookups={} out_of_domain={}",
+        "SCALE h={h} w={w} k={k} family={family} rows={rows} fill_with_counts_s={fill_s:.3} lookups={} out_of_domain={}",
         counts.total(),
         counts.out_of_domain
     );
