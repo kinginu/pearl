@@ -420,7 +420,7 @@ impl ScaleProgram {
     /// (`side*k < 2^22`, `eps_idle = 1/64`), comfortably inside the T3 gate's RC16 +
     /// boolean-high-bit capacity of `2^17`.
     fn dead_limit(&self, entries: usize) -> u64 {
-        let policy = JackpotPolicy::default();
+        let policy = JackpotPolicy::for_device(self.device);
         // The device-specific code shift T1/InputQuant bake in is exactly
         // `tau_idle * delta`, an integral power of two.
         debug_assert_eq!(
