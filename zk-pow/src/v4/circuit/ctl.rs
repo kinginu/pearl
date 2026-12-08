@@ -262,12 +262,14 @@ pub(crate) fn lut_inventories<F: Field>(device: Device, scale: &ScaleProgram) ->
 /// columns handled by starky.
 ///
 /// Every table must have at least one looking instance (a consumerless LUT signals a wiring
-/// bug); width consistency of every half is asserted by `CrossTableLookup::new`.
+/// bug) and every instance must target a listed table (it would otherwise be dropped
+/// unproven); width consistency of every half is asserted by `CrossTableLookup::new`.
 pub fn lut_cross_table_lookups<F: Field>(
     tables: &[LutTable],
     inventories: &[(TableIdx, Vec<LutLookup<F>>)],
 ) -> Vec<CrossTableLookup<F>> {
-    tables
+    let mut assembled = 0;
+    let channels = tables
         .iter()
         .enumerate()
         .map(|(i, &table)| {
@@ -281,12 +283,16 @@ pub fn lut_cross_table_lookups<F: Field>(
                 })
                 .collect();
             assert!(!looking.is_empty(), "{table:?} has no looking instances");
+            assembled += looking.len();
             let looked = (0..num_slots(table))
                 .map(|slot| ctl_looked_lut_slot(lut_table_idx(i), table, slot))
                 .collect();
             CrossTableLookup::new(looking, looked)
         })
-        .collect()
+        .collect();
+    let declared: usize = inventories.iter().map(|(_, lookups)| lookups.len()).sum();
+    assert_eq!(assembled, declared, "a lookup targets a table outside the committed list");
+    channels
 }
 
 #[cfg(test)]
@@ -304,6 +310,13 @@ mod tests {
             let scale = ScaleProgram::new_for_device(4, 4, 2048, 32, device);
             let ctls = all_cross_table_lookups::<F>(device, &scale);
             assert_eq!(ctls.len(), num_ctl_channels(device), "eight main channels + one per LUT");
+            let instances: usize = lut_inventories::<F>(device, &scale).iter().map(|(_, l)| l.len()).sum();
+            let expected = match device {
+                Device::H100 => 602,
+                Device::B200 => 595,
+                Device::Tensix => 637,
+            };
+            assert_eq!(instances, expected, "{device:?}");
         }
     }
 }
