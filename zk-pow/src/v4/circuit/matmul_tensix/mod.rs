@@ -12,6 +12,8 @@ pub(crate) mod forgery;
 mod prove_tests;
 pub mod stark;
 #[cfg(test)]
+mod review_tests;
+#[cfg(test)]
 mod tests;
 pub mod witness;
 

@@ -2,8 +2,7 @@
 //!
 //! The operand-code and cell-result halves are B200's with this AIR's column map (32 products
 //! per row, same keys and multiplicities). The LUT inventory targets the committed tables of
-//! `luts::tensix_lut_tables`.
-//! STUB: register this inventory in `circuit::ctl::lut_inventories` (DESIGN.md).
+//! `luts::tensix_lut_tables`; `circuit::ctl::lut_inventories` registers it for Tensix batches.
 
 use plonky2::field::types::Field;
 use starky::cross_table_lookup::TableWithColumns;
@@ -71,8 +70,8 @@ pub fn ctl_cell_results_looked_matmul_tensix<F: Field>() -> TableWithColumns<F> 
     )
 }
 
-/// The term limbs (MT4/MT5): `Y + 2^28 < 2^29`, `r' < 2^30`, `2P - 1 - r' < 2^30`. High limbs are
-/// scaled into RC16 (13 and 14 bits), as B200 does for its 10-bit carry limbs.
+/// The term limbs (MT4/MT5), high limbs scaled into RC16 as B200 does. This bounds the recomposed values,
+/// not the limbs: `Y + 2^28 < 2^29 + 57344`, and `r'`, `2P - 1 - r'` below `2^30 + 49152`.
 fn term_range_checks<F: Field>(t: &TermView<usize>, out: &mut Vec<LutLookup<F>>) {
     let scale = |bits: u64| F::from_canonical_u64(1 << (16 - bits));
     out.push(LutLookup::rc16(Column::single(t.value_lo)));

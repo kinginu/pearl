@@ -1,4 +1,4 @@
-//! Witness-vs-replay, constraint, lookup and census tests for the Tensix skeleton.
+//! Witness-vs-replay, constraint, lookup and census tests for the Tensix matmul AIR.
 //!
 //! `TENSIX_MODEL_VECTORS` may point at `pip/vectors/model_vectors.txt`; without it the tests use
 //! the inline vectors of the PIP's Test Vectors section.

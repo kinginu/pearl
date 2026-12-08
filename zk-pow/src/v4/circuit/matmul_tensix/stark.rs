@@ -1,4 +1,4 @@
-//! SKELETON: proves the Tensix (`MatMul_TENSIX`) FP8 E4M3 accumulation, two `MVMUL` steps per row.
+//! Proves the Tensix (`MatMul_TENSIX`) FP8 E4M3 accumulation, two `MVMUL` steps per row.
 //!
 //! Normative model: `pip-9999.md`, section `MatMul_TENSIX`. Design and constraint numbering:
 //! `DESIGN.md` (MT1..MT16). Everything here mirrors `matmul_b200_stark::stark`.
@@ -13,15 +13,15 @@
 //!
 //! Per lane: `A_j = round_half_away(P_j / 2^s_j)` with `s_j = anchor - (T_j + 19)`, 0 from 13,
 //! served whole by TENSIXALIGN; `S_L = sum of signed A_j`. Per step: `X = max(X_a, X_b, de)`,
-//! `Y_L = floor((2*S_L*2^13 + P_L) / 2*P_L)` (ties toward +inf), `W = floor((2D + P_d) / 2*P_d)`
+//! `Y_L = floor((2*S_L*2^13 + P_L) / (2*P_L))` (ties toward +inf), `W = floor((2D + P_d) / (2*P_d))`
 //! on the magnitude (ties away), `V = Y_a + Y_b +/- W`, then floor-normalise `|V|` to 24 bits,
 //! round half away on the magnitude, carry into the exponent: `R = X + width - 24 + carry`.
 //!
 //! # Status
 //!
 //! Arithmetic constraints MT1..MT16 are implemented; lookup-borne facts are declared in
-//! `super::ctl` against the committed tables of `luts::tensix`. The batch/driver integration
-//! and the policy device constants are `STUB:` items (DESIGN.md, Remaining work).
+//! `super::ctl` against the committed tables of `luts::tensix`. `circuit::ctl` and
+//! `circuit::driver` wire the table into Tensix batches.
 
 use core::borrow::Borrow;
 use std::marker::PhantomData;
@@ -40,6 +40,7 @@ use super::columns::{
     NUM_MATMUL_PUBLIC_INPUTS, NUM_MATMUL_TENSIX_COLUMNS, STEPS_PER_ROW, StepView, TermView, lane_of,
 };
 // The product model and both row functions live with the tables they generate.
+use crate::v4::circuit::luts::tensix::SHIFT_CAP;
 #[cfg(test)]
 pub(crate) use crate::v4::circuit::luts::tensix::tensix_align_row;
 pub(crate) use crate::v4::circuit::luts::tensix::{
@@ -56,12 +57,21 @@ use crate::v4::circuit::utils::symbolic_evaluator::SymbolicEvaluator;
 pub(crate) const LANE_EXPONENT_OFFSET: u64 = 108;
 /// Lane sums enter the three-term add as `S_L * 2^13` (10 to 23 fractional bits).
 pub(crate) const LANE_TERM_LIFT: u32 = 13;
+/// Largest product significand `P = 16*qa*qb`.
+const MAX_PRODUCT: u64 = 16 * 15 * 15;
+// TensixShift's cap matches the PIP's `min(n, 31)` only while every lane term is below 2^(cap - 1).
+const _: () = assert!((LANE_WIDTH as u64 * MAX_PRODUCT) << LANE_TERM_LIFT < 1 << (SHIFT_CAP - 1));
 /// Offset of the term value limbs: `Y + 2^28 in [0, 2^29)`.
 pub(crate) const TERM_VALUE_OFFSET: i64 = 1 << 28;
 /// A nonzero step output with FP32 exponent field `R` has binade `R - 127 + 139 = R + 12`.
 pub(crate) const OUTPUT_BINADE_OFFSET: u64 = 12;
 /// Exact lane-anchor census: `E_GRID_L = max(M_L - 10 + 157, E_CELL)` with `M_L = anchor - 19`.
 pub(crate) const LANE_ANCHOR_GRID_OFFSET: u64 = 157 - 10 - PRODUCT_EXPONENT_BIAS as u64;
+// The census window in the offset above is the device's, which the plaintext policy reads.
+const _: () = assert!(
+    LANE_ANCHOR_GRID_OFFSET
+        == 157 - crate::v4::api::public_params::Device::Tensix.fp8_window_bits() as u64 - PRODUCT_EXPONENT_BIAS as u64
+);
 /// Largest finite FP32 exponent field; MT11 range-guards step outputs against it.
 pub(crate) const MAX_OUT_EXPONENT: u64 = 254;
 const SIG24_MIN: u64 = 1 << 23;
@@ -219,7 +229,8 @@ pub(crate) struct StepWitness {
     pub(crate) round_up: bool,
     pub(crate) round_slack: u64,
     pub(crate) round_carry: bool,
-    /// `R` before the PIP's flush/overflow tests (never triggered inside a cell).
+    /// `R` before the PIP's flush/overflow tests, which never trigger: every accumulator is `(0, 0, 0)`
+    /// or has `R in [86, 254]` and `D in [2^23, 2^24)`, by induction over steps.
     pub(crate) unbounded_exponent: i64,
     pub(crate) out: Fp32Triple,
 }
@@ -643,6 +654,8 @@ pub(crate) fn eval_matmul_tensix_constraints<V, S, E>(
 
     for s in 0..STEPS_PER_ROW {
         let st = &lv.steps[s];
+        // MT5 and MT7 take `de = 0 => D = 0` and `ds` a bit from the invariant at `unbounded_exponent`,
+        // which holds by induction across rows (MT11 zero path, MT12 chaining and first-row reset).
         let (ds, de, d) = if s == 0 {
             (lv.acc_in_sign, lv.acc_in_exponent, lv.acc_in_significand)
         } else {
@@ -653,7 +666,8 @@ pub(crate) fn eval_matmul_tensix_constraints<V, S, E>(
         let z = st.sum_is_zero;
         let not_z = eval.sub(one, z);
 
-        // ---- MT5 — accumulator term W = round_half_up(D / 2^(X - de)) (TENSIXSHIFT). ----
+        // ---- MT5 — accumulator term W = D / 2^(X - de) rounded half up on the magnitude, i.e. half
+        // away from zero once MT7 applies the sign (TENSIXSHIFT). ----
         eval_term(eval, &st.acc_term, d);
 
         // ---- MT6 — X attains one of X_a, X_b, de (">=" from the TENSIXSHIFT key domains). ----
@@ -841,8 +855,7 @@ impl<F: RichField + Extendable<D>, const D: usize> Stark<F, D> for MatmulStarkTe
         3
     }
 
-    // STUB: party to the operand-code, cell-result and LUT channels once `circuit::ctl` has a
-    // TENSIX arm (DESIGN.md, Remaining work).
+    // Party to the operand-code, cell-result and LUT channels of `circuit::ctl`.
     fn requires_ctls(&self) -> bool {
         true
     }
