@@ -73,6 +73,13 @@ def test_split_leaf_changes_only_the_activation_side():
         default_mining_config(2048, rank=32, device=Device.BLACKWELL, a_chunk_size=96)
 
 
+def device_for_capability_or_none(major):
+    try:
+        return device_for_capability(major)
+    except ValueError:
+        return None
+
+
 @pytest.mark.parametrize(
     ("capability", "device"),
     [((9, 0), Device.HOPPER), ((10, 3), Device.BLACKWELL), ((12, 0), Device.BLACKWELL)],
@@ -85,6 +92,12 @@ def test_capability_resolves_to_the_committed_device(capability, device):
 def test_capability_without_a_committed_device_fails_closed(capability):
     with pytest.raises(ValueError, match=f"sm{capability[0]}{capability[1]}"):
         device_for_capability(*capability)
+
+
+def test_tensix_is_value_4_and_no_capability_maps_to_it():
+    assert Device.TENSIX == 4
+    for major in range(1, 16):
+        assert device_for_capability_or_none(major) is not Device.TENSIX
 
 
 def test_local_device_reads_the_cuda_capability(monkeypatch):

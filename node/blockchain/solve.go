@@ -13,8 +13,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/zkpow"
 )
 
-const v4DeviceH100 = 0
-
 // SolveBlock mines a V4 certificate for header and updates header.ProofCommitment to match. On SimNet, where proofs are
 // not verified, it commits to random public data so each solve yields a distinct block hash just as random matrix
 // iteration in zkpow.MineV4 does. Real mining runs an uninterruptible CPU search at header.Bits, so callers must only
@@ -33,5 +31,5 @@ func SolveBlock(header, parent *wire.BlockHeader, params *chaincfg.Params, heigh
 		cert.Hash = header.BlockHash()
 		return cert, nil
 	}
-	return zkpow.MineV4(header, parent, v4DeviceH100)
+	return zkpow.MineV4(header, parent, zkpow.DeviceH100)
 }

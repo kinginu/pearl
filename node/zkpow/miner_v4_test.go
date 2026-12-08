@@ -47,6 +47,8 @@ func TestMineV4RejectsInvalidInput(t *testing.T) {
 	header.PrevBlock = parent.BlockHash()
 	_, err = MineV4(header, parent, 256)
 	require.ErrorContains(t, err, "unsupported V4 mining device")
+	_, err = MineV4(header, parent, DeviceTensix)
+	require.ErrorContains(t, err, "Tensix) is not enabled")
 	header.Bits = 0
 	_, err = MineV4(header, parent, 1)
 	require.ErrorContains(t, err, "target is zero")

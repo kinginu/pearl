@@ -18,7 +18,7 @@ import (
 
 // MineV4 mines and ZK-proves a small dense V4 job entirely on CPU, using parent
 // as its ancestor. It retries random input commitments at header.Bits until one
-// wins. Device selects the emulated device: 0 = H100, 1 = B200.
+// wins. Device selects the emulated device: 0 = H100, 1 = B200 (see checkMineDevice).
 // Use easy targets for regtest and integration tests: this blocking search
 // has no cancellation or attempt limit, and rebuilds prover setup on every call.
 // On success it sets header.ProofCommitment and returns the sealed certificate.
@@ -26,8 +26,8 @@ func MineV4(header, parent *wire.BlockHeader, device int) (*wire.CertificateV4, 
 	if header == nil || parent == nil {
 		return nil, fmt.Errorf("V4 mining requires header and parent")
 	}
-	if device < 0 || device > 1 {
-		return nil, fmt.Errorf("unsupported V4 mining device %d (0 = H100, 1 = B200)", device)
+	if err := checkMineDevice(device); err != nil {
+		return nil, err
 	}
 	var headerBuf, parentBuf bytes.Buffer
 	if err := header.Serialize(&headerBuf); err != nil {

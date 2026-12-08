@@ -51,7 +51,7 @@ _jackpot_log_cap_warned = False
 _NATIVE_DEVICE = {
     Device.HOPPER: pearl_mining.Device.H100,
     Device.BLACKWELL: pearl_mining.Device.B200,
-}
+}  # Device.TENSIX has no native binding yet; lookups raise KeyError
 _NATIVE_HASH_ID = {
     HashId.BLAKE3_CHUNK_128: pearl_mining.HashId.Blake3Chunk128,
     HashId.BLAKE3_CHUNK_256: pearl_mining.HashId.Blake3Chunk256,

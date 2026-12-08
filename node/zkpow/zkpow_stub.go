@@ -38,6 +38,9 @@ func Mine(header *wire.BlockHeader, certVersion wire.CertificateVersion) (wire.B
 }
 
 func MineV4(header, parent *wire.BlockHeader, device int) (*wire.CertificateV4, error) {
+	if err := checkMineDevice(device); err != nil {
+		return nil, err
+	}
 	return nil, fmt.Errorf("zkpow: build with -tags zkpow to enable V4 mining")
 }
 
