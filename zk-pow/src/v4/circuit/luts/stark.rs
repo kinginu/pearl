@@ -26,8 +26,10 @@ use super::super::scale_stark::stark::{CODE_448, rnernd_reference};
 use super::super::unpredictability::{sig_nonzero, sig_width};
 use super::LutTable;
 use super::columns::{
-    fp32_tool_key, log16_key, lut_live_rows, lut_num_columns, num_precommitted_columns, num_slots, rnernd_stored_values,
+    align_window, fp32_tool_key, log16_key, lut_live_rows, lut_num_columns, num_precommitted_columns, num_slots,
+    rnernd_stored_values,
 };
+use super::tensix::{tensix_align_row, tensix_shift_power};
 use crate::v4::api::compute::bf16_div;
 use crate::v4::circuit::trace_padding::trace_padded_height;
 
@@ -50,7 +52,7 @@ pub fn generate<F: Field>(table: LutTable, slot: usize) -> Vec<Vec<F>> {
                 | LutTable::Fp32Tools => 2,
                 LutTable::Xor8 => 3,
                 LutTable::DownscaleThreshold | LutTable::DownscaleThresholdH100 | LutTable::Int8Dec | LutTable::RneRnd => 4,
-                LutTable::ProdAlign15 | LutTable::B200Align => 5,
+                LutTable::ProdAlign15 | LutTable::B200Align | LutTable::TensixAlign => 5,
                 _ => 1,
             };
             vec![Vec::with_capacity(height); arity]
@@ -199,6 +201,16 @@ pub fn generate<F: Field>(table: LutTable, slot: usize) -> Vec<Vec<F>> {
                 columns[3].push(f(key >> 8));
                 columns[4].push(f(p.biased_binade()));
             }
+            // The whole Tensix product, rounded at the lane shift (the AIR's mirror; slot = shift).
+            LutTable::TensixAlign => {
+                let (aligned, exponent, code_a, code_b, binade) = tensix_align_row(key as u8, (key >> 8) as u8, slot as u64);
+                let magnitude = f(aligned.unsigned_abs());
+                columns[0].push(if aligned < 0 { -magnitude } else { magnitude });
+                for (column, value) in columns[1..].iter_mut().zip([exponent, code_a, code_b, binade]) {
+                    column.push(f(value));
+                }
+            }
+            LutTable::TensixShift => columns[0].push(f(tensix_shift_power(key))),
             LutTable::WidthNorm => {
                 let abs = ((slot as u64) << 16) | key;
                 let (width, sig14) = if abs == 0 {
@@ -359,16 +371,17 @@ pub fn lut_precommitted_values<F: Field>(table: LutTable) -> Vec<Vec<F>> {
                 | LutTable::ExpInfo
                 | LutTable::Clamp22
                 | LutTable::Pow2D
-                | LutTable::Pow2Gb => {
+                | LutTable::Pow2Gb
+                | LutTable::TensixShift => {
                     // The argument selects slot zero; it is not a padding value.
                     cols.extend(generate::<F>(table, 0));
                 }
-                // Eight signed truncations span every alignment shift; decode fields are shared.
-                LutTable::ProdAlign15 | LutTable::B200Align => {
-                    let shift = if table == LutTable::ProdAlign15 { 7 } else { 19 };
+                // The stored window spans every inexact alignment shift; decode fields are shared.
+                LutTable::ProdAlign15 | LutTable::B200Align | LutTable::TensixAlign => {
+                    let (shift, stored) = align_window(table);
                     let mut base = generate::<F>(table, shift);
                     cols.push(base.remove(0));
-                    for j in 1..8 {
+                    for j in 1..stored {
                         cols.push(generate::<F>(table, shift + j).remove(0));
                     }
                     let mut shared = base.into_iter();
@@ -512,6 +525,8 @@ pub type Pow2GStark<F, const D: usize> = LutStark<F, D, { lut_num_columns(LutTab
 pub type ProdAlign15Stark<F, const D: usize> = LutStark<F, D, { lut_num_columns(LutTable::ProdAlign15) }>;
 pub type WidthNormStark<F, const D: usize> = LutStark<F, D, { lut_num_columns(LutTable::WidthNorm) }>;
 pub type B200AlignStark<F, const D: usize> = LutStark<F, D, { lut_num_columns(LutTable::B200Align) }>;
+pub type TensixAlignStark<F, const D: usize> = LutStark<F, D, { lut_num_columns(LutTable::TensixAlign) }>;
+pub type TensixShiftStark<F, const D: usize> = LutStark<F, D, { lut_num_columns(LutTable::TensixShift) }>;
 pub type Pow2GbStark<F, const D: usize> = LutStark<F, D, { lut_num_columns(LutTable::Pow2Gb) }>;
 pub type Width32Stark<F, const D: usize> = LutStark<F, D, { lut_num_columns(LutTable::Width32) }>;
 pub type Width16Stark<F, const D: usize> = LutStark<F, D, { lut_num_columns(LutTable::Width16) }>;
@@ -536,6 +551,8 @@ pub(crate) fn boxed_lut_stark<F: RichField + Extendable<D>, const D: usize>(tabl
         LutTable::ProdAlign15 => Box::new(ProdAlign15Stark::<F, D>::new(table)),
         LutTable::WidthNorm => Box::new(WidthNormStark::<F, D>::new(table)),
         LutTable::B200Align => Box::new(B200AlignStark::<F, D>::new(table)),
+        LutTable::TensixAlign => Box::new(TensixAlignStark::<F, D>::new(table)),
+        LutTable::TensixShift => Box::new(TensixShiftStark::<F, D>::new(table)),
         LutTable::Pow2Gb => Box::new(Pow2GbStark::<F, D>::new(table)),
         LutTable::Width32 => Box::new(Width32Stark::<F, D>::new(table)),
         LutTable::Width16 => Box::new(Width16Stark::<F, D>::new(table)),

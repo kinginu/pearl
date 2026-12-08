@@ -20,8 +20,8 @@
 //! # Status
 //!
 //! Arithmetic constraints MT1..MT16 are implemented; lookup-borne facts are declared in
-//! `super::ctl`. The LUT tables themselves, the batch/driver integration and the policy
-//! device constants are `STUB:` items (DESIGN.md, Remaining work).
+//! `super::ctl` against the committed tables of `luts::tensix`. The batch/driver integration
+//! and the policy device constants are `STUB:` items (DESIGN.md, Remaining work).
 
 use core::borrow::Borrow;
 use std::marker::PhantomData;
@@ -39,6 +39,10 @@ use super::columns::{
     GROUP_WIDTH, LANE_WIDTH, LANES_PER_ROW, MATMUL_TENSIX_COL_MAP, MatmulTensixColumnsView, NUM_LANE_ATT_LINKS,
     NUM_MATMUL_PUBLIC_INPUTS, NUM_MATMUL_TENSIX_COLUMNS, STEPS_PER_ROW, StepView, TermView, lane_of,
 };
+// The product model and both row functions live with the tables they generate.
+pub(crate) use crate::v4::circuit::luts::tensix::{PRODUCT_EXPONENT_BIAS, TensixProduct, bit_length, tensix_shift_power};
+#[cfg(test)]
+pub(crate) use crate::v4::circuit::luts::tensix::{TENSIX_ALIGN_SLOTS, tensix_align_row};
 use crate::v4::circuit::matmul_b200_stark::stark::{MatmulScheduleView, eval_matmul_schedule_constraints};
 use crate::v4::circuit::trace_padding::trace_padded_height;
 use crate::v4::circuit::unpredictability::skip;
@@ -46,20 +50,12 @@ use crate::v4::circuit::utils::evaluator::Evaluator;
 use crate::v4::circuit::utils::native_evaluator::NativeEvaluator;
 use crate::v4::circuit::utils::symbolic_evaluator::SymbolicEvaluator;
 
-/// `PRODUCT_EXPONENTS = Ea + Eb + 19`, so live products span `[1, 35]` and 0 is the sentinel.
-pub(crate) const PRODUCT_EXPONENT_BIAS: i64 = 19;
 /// `X_L = T + 127 = PRODUCT_EXPONENT + 108` for a live lane.
 pub(crate) const LANE_EXPONENT_OFFSET: u64 = 108;
-/// A lane shift of 13 or more rounds every product to zero (`P < 2^12`).
-pub(crate) const VANISH_SHIFT: u64 = 13;
 /// Lane sums enter the three-term add as `S_L * 2^13` (10 to 23 fractional bits).
 pub(crate) const LANE_TERM_LIFT: u32 = 13;
-/// TENSIXSHIFT cap: `|S_L * 2^13| < 2^28` and `D < 2^24`, so shifts from 29 round to 0.
-pub(crate) const SHIFT_CAP: u64 = 29;
 /// Offset of the term value limbs: `Y + 2^28 in [0, 2^29)`.
 pub(crate) const TERM_VALUE_OFFSET: i64 = 1 << 28;
-/// Census binade bias, shared with H100/B200: `binade = floor(log2 |x|) + 139`.
-pub(crate) const BINADE_BIAS: u64 = 139;
 /// A nonzero step output with FP32 exponent field `R` has binade `R - 127 + 139 = R + 12`.
 pub(crate) const OUTPUT_BINADE_OFFSET: u64 = 12;
 /// Exact lane-anchor census: `E_GRID_L = max(M_L - 10 + 157, E_CELL)` with `M_L = anchor - 19`.
@@ -115,90 +111,6 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulStarkTensix<F, D> {
             F::from_canonical_usize(self.h * self.k),
         ]
     }
-}
-
-/// E4M3 byte to `(sign, q, E)`, or `None` for `0x00`/`0x80`. `0x7F`/`0xFF` decode literally;
-/// they never reach the AIR because the saturating QCAST never emits them.
-pub(crate) fn decode_e4m3(code: u8) -> Option<(bool, u64, i64)> {
-    let sign = code >> 7 == 1;
-    let e = ((code >> 3) & 0xF) as i64;
-    let m = (code & 7) as u64;
-    match (e, m) {
-        (0, 0) => None,
-        (0, _) => {
-            let p = 63 - m.leading_zeros() as i64;
-            Some((sign, m << (3 - p), p - 9))
-        }
-        _ => Some((sign, 8 + m, e - 7)),
-    }
-}
-
-fn bit_length(x: u64) -> u64 {
-    (64 - x.leading_zeros()) as u64
-}
-
-/// One exact product in the AIR frame; also the TENSIXALIGN row function's decode.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct TensixProduct {
-    /// `16 * qa * qb`, 0 for a zero product.
-    pub(crate) p: u64,
-    pub(crate) sign: bool,
-    /// `Ea + Eb + 19 in [1, 35]`, 0 for a zero product.
-    pub(crate) exponent: u64,
-    /// `floor(log2 |product|) + 139 in [121, 156]`, 0 for a zero product.
-    pub(crate) binade: u64,
-}
-
-impl TensixProduct {
-    pub(crate) fn new(code_a: u8, code_b: u8) -> Self {
-        match (decode_e4m3(code_a), decode_e4m3(code_b)) {
-            (Some((sa, qa, ea)), Some((sb, qb, eb))) => {
-                let qq = qa * qb;
-                let t = ea + eb;
-                Self {
-                    p: 16 * qq,
-                    sign: sa != sb,
-                    exponent: (t + PRODUCT_EXPONENT_BIAS) as u64,
-                    // |product| = qq * 2^(T-6), and qq has 7 or 8 bits.
-                    binade: (t + bit_length(qq) as i64 - 7 + BINADE_BIAS as i64) as u64,
-                }
-            }
-            _ => Self::default(),
-        }
-    }
-
-    /// Signed `A_j` at lane shift `shift`: magnitude rounded half up, zero from shift 13.
-    pub(crate) fn aligned(&self, shift: u64) -> i64 {
-        let mag = match shift {
-            0 => self.p,
-            s if s >= VANISH_SHIFT => 0,
-            s => (self.p + (1 << (s - 1))) >> s,
-        } as i64;
-        if self.sign { -mag } else { mag }
-    }
-}
-
-/// TENSIXALIGN row: key `(code_a, code_b, shift)`, values
-/// `(A, PRODUCT_EXPONENT, code_a, code_b, BINADE)`. Shifts span `[0, 35]` (36 slots).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn tensix_align_row(code_a: u8, code_b: u8, shift: u64) -> (i64, u64, u64, u64, u64) {
-    let product = TensixProduct::new(code_a, code_b);
-    (
-        product.aligned(shift),
-        product.exponent,
-        code_a as u64,
-        code_b as u64,
-        product.binade,
-    )
-}
-
-/// Number of TENSIXALIGN slots (one per shift).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const TENSIX_ALIGN_SLOTS: u64 = 36;
-
-/// TENSIXSHIFT row: key `d in [0, 255]`, value `2^min(d, 29)`.
-pub(crate) fn tensix_shift_power(d: u64) -> u64 {
-    1 << d.min(SHIFT_CAP)
 }
 
 /// One lane of 8 products after alignment.
