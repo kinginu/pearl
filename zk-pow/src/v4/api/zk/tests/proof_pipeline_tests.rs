@@ -237,6 +237,7 @@ fn go_fixture(device: Device) -> (IncompleteBlockHeader, Vec<BlockHeader>, Vec<u
     let suffix = match device {
         Device::H100 => "h100",
         Device::B200 => "b200",
+        Device::Tensix => unreachable!("the Go fixtures cover the cached devices only"),
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../node/zkpow/testdata/fp8_zk_proof_{suffix}.bin"));
     let data = std::fs::read(path).expect("read committed Go fixture");
