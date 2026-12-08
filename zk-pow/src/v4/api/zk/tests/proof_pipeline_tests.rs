@@ -266,6 +266,22 @@ fn embedded_cache_verifies_the_committed_go_fixtures() {
         cache
             .verify_block(&header, &chain, &public_data, &proof_data)
             .unwrap_or_else(|e| panic!("{device:?} fixture must verify: {e:#}"));
+
+        // The same certificate relabelled as Tensix: the device byte follows the ancestor
+        // header and pB's `k` (u32), `r` (u16) and `Quant` bytes.
+        let device_byte = BlockHeader::SERIALIZED_SIZE + 4 + 2 + 1;
+        assert_eq!(public_data[device_byte], device as u8);
+        let mut relabelled = public_data.clone();
+        relabelled[device_byte] = Device::Tensix as u8;
+        let error = cache
+            .verify_block(&header, &chain, &relabelled, &proof_data)
+            .expect_err("a Tensix statement must not verify");
+        if !Device::ALL.contains(&Device::Tensix) {
+            assert!(
+                error.to_string().contains("no cached fp8 verifier setup for Tensix"),
+                "{error:#}"
+            );
+        }
     }
 }
 

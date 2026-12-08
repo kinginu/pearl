@@ -81,6 +81,24 @@ func TestVerifyCertificateV4(t *testing.T) {
 	}
 }
 
+// TestVerifyCertificateV4RelabelledAsTensix rewrites each fixture's device byte to Tensix
+// and rebinds the header: the node has no Tensix verifier setup and must reject it.
+func TestVerifyCertificateV4RelabelledAsTensix(t *testing.T) {
+	// The device byte follows the ancestor header and pB's k (u32), r (u16) and Quant bytes.
+	const deviceByte = wire.MaxBlockHeaderPayload + 4 + 2 + 1
+	for device, value := range map[string]byte{"h100": DeviceH100, "b200": DeviceB200} {
+		t.Run(device, func(t *testing.T) {
+			header, cert := loadFP8FixtureForDevice(t, device)
+			require.Equal(t, value, cert.PublicData[deviceByte])
+			cert.PublicData[deviceByte] = DeviceTensix
+			header.ProofCommitment = cert.ProofCommitment()
+			cert.Hash = header.BlockHash()
+			require.ErrorContains(t, VerifyCertificate(header, cert),
+				"no cached fp8 verifier setup for Tensix")
+		})
+	}
+}
+
 func TestVerifyCertificateV4DisconnectedAncestor(t *testing.T) {
 	header, cert := loadFP8Fixture(t)
 	cert.AncestorHeaders = []wire.BlockHeader{{}}
