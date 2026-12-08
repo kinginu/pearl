@@ -523,6 +523,11 @@ impl Fp8Job {
     /// (rather than panics) on any job outside the fp8 envelope.
     pub fn derive(params: &PublicParams, proposed_header: &IncompleteBlockHeader) -> Result<Self> {
         params.recheck_admission()?;
+        ensure!(
+            params.common().device.has_stark_backend(),
+            "{:?} statements cannot be proven or verified in zero knowledge yet",
+            params.common().device
+        );
         let (h, w, k, r) = (
             params.h() as usize,
             params.w() as usize,
