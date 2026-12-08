@@ -939,6 +939,8 @@ mod tests {
 
     mod bench_layer1_sweep;
 
+    mod tensix_fuzz_proof_tests;
+
     #[test]
     fn warmup_prove_fills_both_wrapper_stages_layered_generators() {
         let mut prover = Fp8Prover::setup(Device::H100).expect("setup");
