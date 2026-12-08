@@ -40,9 +40,11 @@ use super::columns::{
     NUM_MATMUL_PUBLIC_INPUTS, NUM_MATMUL_TENSIX_COLUMNS, STEPS_PER_ROW, StepView, TermView, lane_of,
 };
 // The product model and both row functions live with the tables they generate.
-pub(crate) use crate::v4::circuit::luts::tensix::{PRODUCT_EXPONENT_BIAS, TensixProduct, bit_length, tensix_shift_power};
 #[cfg(test)]
-pub(crate) use crate::v4::circuit::luts::tensix::{TENSIX_ALIGN_SLOTS, tensix_align_row};
+pub(crate) use crate::v4::circuit::luts::tensix::tensix_align_row;
+pub(crate) use crate::v4::circuit::luts::tensix::{
+    PRODUCT_EXPONENT_BIAS, TENSIX_ALIGN_SLOTS, TensixProduct, bit_length, tensix_shift_power,
+};
 use crate::v4::circuit::matmul_b200_stark::stark::{MatmulScheduleView, eval_matmul_schedule_constraints};
 use crate::v4::circuit::trace_padding::trace_padded_height;
 use crate::v4::circuit::unpredictability::skip;
@@ -344,7 +346,7 @@ fn signed<F: RichField>(v: i64) -> F {
 
 /// Fills the arithmetic columns of one row from its 32 code pairs and incoming accumulator;
 /// returns the row's output accumulator, the lane anchors and the max binade.
-fn fill_row_arithmetic<F: RichField>(
+pub(super) fn fill_row_arithmetic<F: RichField>(
     row: &mut MatmulTensixColumnsView<F>,
     codes_a: &[u8],
     codes_b: &[u8],
