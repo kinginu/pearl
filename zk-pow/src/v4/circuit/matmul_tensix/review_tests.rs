@@ -406,7 +406,7 @@ fn family_row(family: usize, k: usize, side: usize, rng: &mut Rng) -> Vec<u8> {
             }
             // sparse: 25 % zeros of either sign
             2 => {
-                if x % 4 == 0 {
+                if x.is_multiple_of(4) {
                     if (x >> 2) & 1 == 1 { 0x80 } else { 0 }
                 } else {
                     valid((x >> 8) as u8)
@@ -418,7 +418,7 @@ fn family_row(family: usize, k: usize, side: usize, rng: &mut Rng) -> Vec<u8> {
             4 => code(if j < k / 2 { (x >> 8) % 5 } else { 10 + (x >> 8) % 6 }),
             // very sparse: 90 % zeros
             5 => {
-                if x % 10 != 0 {
+                if !x.is_multiple_of(10) {
                     0
                 } else {
                     valid((x >> 8) as u8)
@@ -427,12 +427,12 @@ fn family_row(family: usize, k: usize, side: usize, rng: &mut Rng) -> Vec<u8> {
             // powers of two and few mantissas: exact ties are frequent
             6 => {
                 let e = (x >> 8) % 16;
-                let m = if (x >> 20) % 4 == 0 { (x >> 16) & 7 } else { 0 };
+                let m = if (x >> 20).is_multiple_of(4) { (x >> 16) & 7 } else { 0 };
                 valid(((((x >> 19) & 1) << 7) | (e << 3) | m) as u8)
             }
             // cancellation: pairs (j, j+1) of equal magnitude; A flips the sign of the second
             7 => {
-                if j % 2 == 1 && rng.next() % 4 != 0 {
+                if j % 2 == 1 && !rng.next().is_multiple_of(4) {
                     if side == 0 { v[j - 1] ^ 0x80 } else { v[j - 1] }
                 } else {
                     code(6 + (x >> 8) % 6)
@@ -449,7 +449,7 @@ fn family_row(family: usize, k: usize, side: usize, rng: &mut Rng) -> Vec<u8> {
                         v[j - 16]
                     }
                 } else if side == 0 {
-                    if x % 5 == 0 { code(6 + (x >> 8) % 5) } else { 0 }
+                    if x.is_multiple_of(5) { code(6 + (x >> 8) % 5) } else { 0 }
                 } else {
                     code(6 + (x >> 8) % 4)
                 }
@@ -626,7 +626,7 @@ impl Ctx {
         ] {
             for i in 0..GROUP_WIDTH / 2 {
                 let key = fu(base + v.cell_step * F::from_canonical_u64(32) + F::from_canonical_u64(2 * i as u64));
-                if key < off || key - off >= src.len() as u64 - 1 || (key - off) % 2 != 0 {
+                if key < off || key - off >= src.len() as u64 - 1 || !(key - off).is_multiple_of(2) {
                     return true;
                 }
                 let idx = (key - off) as usize;
@@ -903,6 +903,9 @@ impl Events {
     }
 }
 
+/// Per row: claimed anchors, binades, step (out exponent, zero flag).
+type CensusRow = ([i128; 4], [i128; 32], [(i128, bool); 2]);
+
 fn bitlen(x: i128) -> i128 {
     128 - x.leading_zeros() as i128
 }
@@ -915,14 +918,13 @@ fn witness_cell(ctx: &Ctx, cell: usize, ov_in: Option<&Ov>, mut events: Option<&
     let cell_ov = ov_in.unwrap_or(&none);
     let mut out_rows: Vec<Row> = Vec::with_capacity(rpc);
     let mut acc: (i128, i128, i128) = (0, 0, 0);
-    // per row: claimed anchors, binades, step (out exponent, zero flag)
-    let mut census_in: Vec<([i128; 4], [i128; 32], [(i128, bool); 2])> = Vec::new();
+    let mut census_in: Vec<CensusRow> = Vec::new();
     for j in 0..rpc {
         let mut ev = Events::default();
         let ov = if cell_ov.row == j { cell_ov } else { &none };
         let honest: &View = ctx.rows[cell * rpc + j].borrow();
         let mut row: Row = [F::ZERO; NUM_MATMUL_TENSIX_COLUMNS];
-        let v: &mut View = (&mut row).borrow_mut();
+        let v: &mut View = row.borrow_mut();
         v.is_cell_final = honest.is_cell_final;
         v.is_padding = honest.is_padding;
         v.cell_step = honest.cell_step;
@@ -1254,7 +1256,7 @@ fn selected_rows(stride: usize) -> Vec<(usize, usize, usize)> {
         for (i, ev) in ctx.row_events.iter().enumerate() {
             let keep = ev.special() || {
                 other += 1;
-                other % stride == 0
+                other.is_multiple_of(stride)
             };
             if keep {
                 out.push((ci, i / ctx.rpc(), i % ctx.rpc()));
