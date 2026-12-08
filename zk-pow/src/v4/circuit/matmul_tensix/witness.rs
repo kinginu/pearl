@@ -253,7 +253,6 @@ fn inverse_or_zero<F: RichField>(x: F) -> F {
 impl<F: RichField + Extendable<D>, const D: usize> MatmulStarkTensix<F, D> {
     /// The H100 direct-fill signature: writes the trace into `cols` and returns
     /// `(cell_words, cell_skips)`. Operand layouts are `generate_trace`'s.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn generate_columns(
         &self,
         a_codes: &[u8],

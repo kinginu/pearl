@@ -31,6 +31,7 @@ use starky::stark::Stark;
 
 use super::columns::*;
 use super::ctl::matmul_tensix_lut_lookups;
+use super::forgery::{forge_no_skips, forge_round_up};
 use super::stark::MatmulStarkTensix;
 use super::tests::reference::{self, SplitMix64};
 use super::tests::{check_lookup, codes, policy_census, test_lambdas, to_u64};
@@ -169,6 +170,10 @@ fn witness_for(program: &S, a: &[u8], b: &[u8], count_lookups: bool) -> TensixWi
 
 fn polys(columns: Vec<Vec<F>>) -> Trace {
     columns.into_iter().map(PolynomialValues::new).collect()
+}
+
+fn column_slices(trace: &mut [PolynomialValues<F>]) -> Vec<&mut [F]> {
+    trace.iter_mut().map(|column| column.values.as_mut_slice()).collect()
 }
 
 fn row_at(trace: &[PolynomialValues<F>], r: usize) -> [F; NUM_MATMUL_TENSIX_COLUMNS] {
@@ -548,47 +553,18 @@ fn lookup_bound_forgeries_need_the_lookup_argument() {
 
     // (1) A wrong cell result: flip the final step's round-up bit and follow the identities.
     let mut wrong_result = honest.clone();
-    let (row, honest_word, forged_word) = {
-        let (_, last) = tamper_rows(&program, &honest);
-        let v = view_at(&honest, last);
-        let st = &v.steps[1];
-        assert_eq!(st.round_carry, F::ZERO);
-        let q = to_u64(st.normalized_lo) | (to_u64(st.normalized_hi) << 16);
-        let round_up = 1 - to_u64(st.round_up);
-        assert!(q + round_up < 1 << 24, "the forged rounding must not carry");
-        let gap = F::TWO * st.normalized_remainder - st.truncation_power;
-        let slack = if round_up == 1 { gap } else { -gap - F::ONE };
-        let significand = q + round_up;
-        let word = (to_u64(st.out_sign) << 31) | (to_u64(st.out_exponent) << 23) | (significand - (1 << 23));
-        let step = &m.steps[1];
-        for (col, value) in [
-            (step.round_up, F::from_canonical_u64(round_up)),
-            (step.round_slack, slack),
-            (
-                step.carry_slack_inverse,
-                F::from_canonical_u64((1 << 24) - significand).inverse(),
-            ),
-            (step.out_significand, F::from_canonical_u64(significand)),
-            (m.cell_result_f32_lo, F::from_canonical_u64(word & 0xFFFF)),
-            (m.cell_result_f32_hi, F::from_canonical_u64(word >> 16)),
-        ] {
-            wrong_result[col].values[last] = value;
-        }
-        let honest_word = to_u64(v.cell_result_f32_lo) | (to_u64(v.cell_result_f32_hi) << 16);
-        (last, honest_word, word)
-    };
-    assert_ne!(honest_word, forged_word);
+    let (_, row) = tamper_rows(&program, &honest);
+    let v = view_at(&honest, row);
+    let honest_word = to_u64(v.cell_result_f32_lo) | (to_u64(v.cell_result_f32_hi) << 16);
+    let forged_word = forge_round_up(&mut column_slices(&mut wrong_result), row).expect("the row hosts the forgery");
+    assert_ne!(honest_word as u32, forged_word);
 
     // (2) A forged census: declare that a cell with skipped summands skips none.
     let mut no_skips = honest.clone();
     let cell = (0..program.h * program.w)
         .find(|&cell| honest[m.cell_skips].values[(cell + 1) * rpc - 1] != F::ZERO)
         .expect("a cell with skipped summands");
-    for r in cell * rpc..(cell + 1) * rpc {
-        for col in m.skip_flag.into_iter().chain([m.cell_skips]) {
-            no_skips[col].values[r] = F::ZERO;
-        }
-    }
+    forge_no_skips(&mut column_slices(&mut no_skips), cell * rpc..(cell + 1) * rpc);
 
     for (what, trace, expect) in [
         ("wrong cell result via round-up", wrong_result, format!("row {row}: RC16")),

@@ -209,6 +209,9 @@ impl LutMultiplicities {
 /// reporting the multiset check cannot give.
 pub struct LutChecker<F: PrimeField64> {
     pub multiplicities: LutMultiplicities,
+    /// Leave lookups whose key no table row serves uncounted instead of failing the walk.
+    #[cfg(test)]
+    pub(crate) skip_unserved: bool,
     _phantom: core::marker::PhantomData<F>,
 }
 
@@ -216,6 +219,8 @@ impl<F: PrimeField64> LutChecker<F> {
     pub fn new(tables: &[LutTable]) -> Self {
         Self {
             multiplicities: LutMultiplicities::new(tables),
+            #[cfg(test)]
+            skip_unserved: false,
             _phantom: core::marker::PhantomData,
         }
     }
@@ -306,6 +311,8 @@ impl<F: PrimeField64> LutChecker<F> {
             None
         };
 
+        #[cfg(test)]
+        let skip_unserved = self.skip_unserved;
         let chunk_results: Vec<Result<LutMultiplicities, String>> = (0..num_chunks)
             .into_par_iter()
             .map(|chunk| {
@@ -337,7 +344,12 @@ impl<F: PrimeField64> LutChecker<F> {
                         let words = plan.eval_instance(trace, row, public_inputs, validate || plan.walk_values);
                         let keys = &words.keys[..words.num_keys];
                         let values = &words.values[..words.num_values];
-                        let (slot, table_row) = LutMultiplicities::resolve(plan.table, keys, values).map_err(err)?;
+                        let resolved = LutMultiplicities::resolve(plan.table, keys, values);
+                        #[cfg(test)]
+                        if skip_unserved && resolved.is_err() {
+                            continue;
+                        }
+                        let (slot, table_row) = resolved.map_err(err)?;
                         if let Some(outputs) = &outputs {
                             let outputs = &outputs[&(plan.table, slot)];
                             // BYTES2/PAIR128 bind only their key tuple, already checked by resolution.

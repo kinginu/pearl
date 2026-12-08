@@ -79,8 +79,8 @@ use super::blake3_stark::columns::{NUM_BLAKE3_COLUMNS, NUM_BLAKE3_PUBLIC_INPUTS,
 use super::blake3_stark::stark::{Blake3KnownInputs, Blake3Program, Blake3Stark, Blake3TraceInputs, calloc_rows};
 use super::coefficient_stark::CoefficientStark;
 use super::ctl::{
-    NUM_B200_ALL_TABLES, NUM_H100_ALL_TABLES, NUM_TABLES, Table, all_cross_table_lookups, lut_inventories, lut_tables,
-    num_all_tables,
+    NUM_B200_ALL_TABLES, NUM_H100_ALL_TABLES, NUM_TABLES, NUM_TENSIX_ALL_TABLES, Table, all_cross_table_lookups,
+    lut_inventories, lut_tables, num_all_tables,
 };
 use super::input_quant_stark::columns::{NUM_INPUT_QUANT_COLUMNS, NUM_INPUT_QUANT_PUBLIC_INPUTS};
 use super::input_quant_stark::stark::{InputQuantProgram, InputQuantStark};
@@ -89,6 +89,7 @@ use super::luts::{LutChecker, lut_live_rows, lut_preprocessed_data, lut_trace, n
 use super::matmul_b200_stark::columns::NUM_MATMUL_PUBLIC_INPUTS;
 use super::matmul_b200_stark::{MatmulB200ColumnsView, MatmulStarkB200};
 use super::matmul_h100::MatmulStarkH100;
+use super::matmul_tensix::MatmulStarkTensix;
 use super::scale_stark::columns::NUM_SCALE_PUBLIC_INPUTS;
 use super::scale_stark::stark::{ScaleProgram, ScaleStark};
 use super::xor_fold_stark::columns::NUM_XOR_FOLD_PUBLIC_INPUTS;
@@ -270,6 +271,7 @@ pub(super) fn statement_digest_to_hash_out<F: RichField>(digest: Hash256) -> Has
 enum MatmulBackend<F: RichField + Extendable<D>, const D: usize> {
     H100(MatmulStarkH100<F, D>),
     B200(MatmulStarkB200<F, D>),
+    Tensix(MatmulStarkTensix<F, D>),
 }
 
 impl<F: RichField + Extendable<D>, const D: usize> MatmulBackend<F, D> {
@@ -277,7 +279,7 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulBackend<F, D> {
         match device {
             Device::H100 => Self::H100(MatmulStarkH100::new(h, w, k)),
             Device::B200 => Self::B200(MatmulStarkB200::new(h, w, k)),
-            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+            Device::Tensix => Self::Tensix(MatmulStarkTensix::new(h, w, k)),
         }
     }
 
@@ -286,6 +288,7 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulBackend<F, D> {
         match self {
             Self::H100(stark) => stark.num_rows(),
             Self::B200(stark) => stark.num_rows(),
+            Self::Tensix(stark) => stark.num_rows(),
         }
     }
 
@@ -294,6 +297,7 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulBackend<F, D> {
         match self {
             Self::H100(_) => super::matmul_h100::columns::NUM_MATMUL_COLUMNS,
             Self::B200(_) => super::matmul_b200_stark::columns::NUM_MATMUL_B200_COLUMNS,
+            Self::Tensix(_) => super::matmul_tensix::NUM_MATMUL_TENSIX_COLUMNS,
         }
     }
 
@@ -302,6 +306,7 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulBackend<F, D> {
         match self {
             Self::H100(stark) => stark.public_inputs(),
             Self::B200(stark) => stark.public_inputs(),
+            Self::Tensix(stark) => stark.public_inputs(),
         }
     }
 
@@ -314,14 +319,15 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulBackend<F, D> {
         match self {
             Self::H100(stark) => stark,
             Self::B200(stark) => stark,
+            Self::Tensix(stark) => stark,
         }
     }
 
     /// The joined-schedule trace fill: the selected AIR's trace written
     /// column-major straight into the caller's zeroed column buffers, with the cell
     /// results (`cell_words`, `cell_skips`) returned by the cell workers instead of read
-    /// back out of the trace. Only the H100 backend has the direct fill; B200 falls
-    /// back to the row fill + transpose.
+    /// back out of the trace. H100 and Tensix have the direct fill; B200 falls back to the
+    /// row fill + transpose.
     fn fill_columns(
         &self,
         a_codes: &[u8],
@@ -332,6 +338,7 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulBackend<F, D> {
     ) -> (Vec<u32>, Vec<u64>) {
         match self {
             Self::H100(stark) => stark.generate_columns(a_codes, b_codes, a_lambdas, b_lambdas, cols),
+            Self::Tensix(stark) => stark.generate_columns(a_codes, b_codes, a_lambdas, b_lambdas, cols),
             Self::B200(stark) => {
                 let (rows, _) = stark.generate_trace(a_codes, b_codes, a_lambdas, b_lambdas);
                 let trace = column_major(&rows);
@@ -386,7 +393,14 @@ pub struct Fp8System<F: RichField + Extendable<D>, const D: usize> {
     known: BatchKnownColumns<F>,
     /// Device-specific CTL channels, table indices in canonical order.
     ctls: Vec<CrossTableLookup<F>>,
+    /// Rewrites the finished Matmul fill (columns, cell words, cell skips) before the
+    /// downstream tables read it; lookups it leaves unserved are not counted.
+    #[cfg(test)]
+    matmul_forgery: Option<MatmulForgery<F>>,
 }
+
+#[cfg(test)]
+type MatmulForgery<F> = Box<dyn Fn(&mut [&mut [F]], &mut [u32], &mut [u64]) + Send + Sync>;
 
 impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
     /// Derives the six main tables' verifier-known columns from a statement. This is
@@ -524,6 +538,8 @@ impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
             config,
             known,
             ctls,
+            #[cfg(test)]
+            matmul_forgery: None,
         }
     }
 
@@ -787,6 +803,12 @@ impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
                                 &iq_native.b_lambdas,
                                 &mut mm_slices,
                             );
+                            #[cfg(test)]
+                            let (mut cell_words, mut cell_skips) = (cell_words, cell_skips);
+                            #[cfg(test)]
+                            if let Some(forge) = &self.matmul_forgery {
+                                forge(&mut mm_slices, &mut cell_words, &mut cell_skips);
+                            }
                             // ---- XorFold: fold Matmul's finished cell words into the lottery
                             // lanes, returning the lane-final lottery words for Blake3's
                             // jackpot block (same fold, no trace read-back). ----
@@ -873,6 +895,10 @@ impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
                     LutChecker::<F>::new(&tables)
                 })
                 .collect::<Vec<_>>();
+            #[cfg(test)]
+            if self.matmul_forgery.is_some() {
+                counters[Table::Matmul as usize].skip_unserved = true;
+            }
             {
                 use plonky2_maybe_rayon::{IndexedParallelIterator as _, MaybeParIterMut as _, ParallelIterator as _};
                 counters
@@ -939,7 +965,7 @@ impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
         match self.device() {
             Device::H100 => prove!(NUM_H100_ALL_TABLES),
             Device::B200 => prove!(NUM_B200_ALL_TABLES),
-            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+            Device::Tensix => prove!(NUM_TENSIX_ALL_TABLES),
         }
     }
 
@@ -1001,7 +1027,7 @@ impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
         match self.device() {
             Device::H100 => verify!(NUM_H100_ALL_TABLES),
             Device::B200 => verify!(NUM_B200_ALL_TABLES),
-            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+            Device::Tensix => verify!(NUM_TENSIX_ALL_TABLES),
         }
     }
 }
@@ -1221,13 +1247,13 @@ mod tests {
     /// Construct the full consensus envelope, including independent main tables
     /// whose maximum degrees coincide. No geometry-specific circuit is selected.
     #[test]
-    fn universal_envelopes_build_for_both_devices() {
+    fn universal_envelopes_build_for_every_device() {
         use hashbrown::HashMap;
         use plonky2::plonk::circuit_builder::CircuitBuilder;
         use starky::batch_recursive_verifier::BatchKnownColumnsTarget;
         use starky::batch_universal::verify_universal_batch_stark_proof_circuit;
 
-        for device in [Device::H100, Device::B200] {
+        for device in [Device::H100, Device::B200, Device::Tensix] {
             let (header, mut plain) = fixture_job();
             plain.job.common.device = device;
             let system = build_system(&build_fixture_from_job(header, plain));
@@ -1270,7 +1296,7 @@ mod tests {
             let target = match device {
                 Device::H100 => compile_verifier!(NUM_H100_ALL_TABLES),
                 Device::B200 => compile_verifier!(NUM_B200_ALL_TABLES),
-                Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+                Device::Tensix => compile_verifier!(NUM_TENSIX_ALL_TABLES),
             }
             .expect("one consensus circuit must support the entire device envelope");
             let proof = &target.proof_with_pis.proof;
@@ -1351,7 +1377,7 @@ mod tests {
         }
 
         let mut reachable: BTreeSet<usize> = per_table.into_iter().flatten().collect();
-        for device in [Device::H100, Device::B200] {
+        for device in [Device::H100, Device::B200, Device::Tensix] {
             reachable.extend(lut_tables(device).into_iter().map(|t| bits(lut_live_rows(t))));
         }
 
@@ -1361,7 +1387,7 @@ mod tests {
 
         // The universal envelope is well-formed: bounds on the ladder,
         // fixed LUT slots, and the ladder headed by the tallest reachable table.
-        for device in [Device::H100, Device::B200] {
+        for device in [Device::H100, Device::B200, Device::Tensix] {
             let envelope = fp8_universal_envelope(device);
             assert_eq!(envelope.ladder, V4_REACHABLE_DEGREE_BITS.to_vec());
             assert_eq!(envelope.degree_ranges.len(), num_all_tables(device));
@@ -1401,7 +1427,7 @@ mod tests {
 
         let fixture = build_fixture(false);
         let mut observed = Vec::new();
-        for device in [Device::H100, Device::B200] {
+        for device in [Device::H100, Device::B200, Device::Tensix] {
             let mut data = public_data(&fixture);
             data.input_quant.device = device;
             data.scale.device = device;
@@ -1437,8 +1463,9 @@ mod tests {
             [
                 ((343, 303, 54), (145, 9, 129, 27), (1608, 1191, 207)),
                 ((343, 303, 54), (145, 9, 129, 27), (1567, 1164, 204)),
+                ((343, 303, 54), (145, 9, 129, 27), (1594, 1176, 207)),
             ],
-            "H100 then B200"
+            "H100, B200, then Tensix"
         );
     }
 
@@ -1538,16 +1565,105 @@ mod tests {
         assert_eq!(starks.len(), 25);
     }
 
+    #[test]
+    fn compact_tensix_batch_area_matches_the_lookup_inventory() {
+        let fx = build_fixture(false);
+        let mut data = public_data(&fx);
+        data.input_quant.device = Device::Tensix;
+        data.scale.device = Device::Tensix;
+        let system = Fp8System::<F, D>::new(data);
+        let starks = system.batch_starks();
+        let config = &system.config().stark_config;
+        let area = |table: usize| {
+            assert_eq!(starks[table].constraint_degree(), 3);
+            let (helpers, zs, _) = CrossTableLookup::num_ctl_helpers_zs_all(system.ctls(), table, config.num_challenges, 3);
+            (starks[table].num_columns(), helpers, zs)
+        };
+        let lut = |table: LutTable| {
+            NUM_TABLES
+                + system
+                    .committed_lut_tables()
+                    .iter()
+                    .position(|&t| t == table)
+                    .unwrap()
+        };
+        assert_eq!(area(Table::Matmul as usize), (375, 279, 21));
+        assert_eq!(area(lut(LutTable::TensixAlign)), (49, 54, 3));
+        assert_eq!(area(lut(LutTable::TensixShift)), (3, 0, 3));
+        assert_eq!(system.ctls().len(), 27);
+        assert_eq!(starks.len(), 25);
+    }
+
     /// The full driver roundtrip on the consistency fixture: setup-time LUT precommitment,
     /// batch proof, verification — then the rejection surface: tampered public inputs, a
     /// wrong consensus cap, a verifier whose class (a) recompute differs (different noise
     /// codes), a diverging `statement_digest`, and a tampered opening.
     #[test]
     fn batch_proof_roundtrips_and_rejects_tampering() {
-        for device in [Device::H100, Device::B200] {
+        for device in [Device::H100, Device::B200, Device::Tensix] {
             let (header, mut plain) = fixture_job();
             plain.job.common.device = device;
             check_batch_roundtrip(build_fixture_from_job(header, plain));
+        }
+    }
+
+    /// Tensix matmul forgeries that keep every arithmetic constraint — a wrong cell word
+    /// through a flipped round-up bit, a skip census forged to zero — fail the lookup
+    /// argument even when the downstream tables and the verifier follow the forger's claims.
+    #[test]
+    fn tensix_lookup_bound_forgeries_are_rejected() {
+        use super::super::matmul_tensix::forgery::{forge_no_skips, forge_round_up};
+
+        let (header, mut plain) = fixture_job();
+        plain.job.common.device = Device::Tensix;
+        let fx = build_fixture_from_job(header, plain);
+        let rows_per_cell = fx.input_quant.k / 32;
+        let forgeries: [(&str, bool, MatmulForgery<F>); 3] = [
+            // Control: the hook and the lenient count alone do not break an honest proof.
+            ("untouched trace", true, Box::new(|_, _, _| {})),
+            (
+                "wrong cell word via round-up",
+                false,
+                Box::new(move |cols, words, _| {
+                    let (cell, word) = (0..words.len())
+                        .find_map(|cell| forge_round_up(cols, (cell + 1) * rows_per_cell - 1).map(|word| (cell, word)))
+                        .expect("some cell hosts the forgery");
+                    assert_ne!(words[cell], word);
+                    words[cell] = word;
+                }),
+            ),
+            (
+                "skip count forged to zero",
+                false,
+                Box::new(move |cols, _, skips| {
+                    let cell = skips.iter().position(|&s| s != 0).expect("a cell with skipped summands");
+                    forge_no_skips(cols, cell * rows_per_cell..(cell + 1) * rows_per_cell);
+                    skips[cell] = 0;
+                }),
+            ),
+        ];
+        let mut timing = TimingTree::default();
+        let preprocessed = build_system(&fx).preprocessed_data::<C>(&mut timing);
+        let cap = preprocessed.cap();
+        for (what, honest, forge) in forgeries {
+            let mut system = build_system(&fx);
+            system.matmul_forgery = Some(forge);
+            let proof = match system.prove::<C>(&witness(&fx), |_| STATEMENT_DIGEST, &preprocessed, None, &mut timing) {
+                Ok(proof) => proof,
+                Err(error) => {
+                    assert!(!honest, "{what}: {error:#}");
+                    println!("{what}: the prover fails: {error:#}");
+                    continue;
+                }
+            };
+            // The forger's own public inputs are the expectation: only the proof can fail.
+            let claimed: [Vec<F>; NUM_TABLES] = core::array::from_fn(|t| proof.public_inputs[t].clone());
+            system.bind_statement_digest(STATEMENT_DIGEST);
+            let verdict = system.verify::<C>(&proof, &claimed, &cap);
+            if let Err(error) = &verdict {
+                println!("{what}: the verifier rejects: {error:#}");
+            }
+            assert_eq!(verdict.is_ok(), honest, "{what}");
         }
     }
 
@@ -1603,7 +1719,7 @@ mod tests {
             "diverging expected public input accepted"
         );
 
-        if system.device() == Device::B200 {
+        if system.device() != Device::H100 {
             let mut tampered = proof.clone();
             let position = system.main_table_positions()[Table::Scale as usize];
             tampered.public_inputs[position][super::super::scale_stark::columns::MINIMUM_NOISE_COVERAGE_PRODUCT_PUBLIC_INPUT] -=

@@ -1,0 +1,52 @@
+//! Test-only forgeries of an honest Tensix matmul trace that keep every arithmetic
+//! constraint, so that only the lookup argument can reject them.
+
+use plonky2::hash::hash_types::RichField;
+
+use super::columns::{MATMUL_TENSIX_COL_MAP, MatmulTensixColumnsView, NUM_MATMUL_TENSIX_COLUMNS};
+
+fn view_at<F: RichField>(cols: &[&mut [F]], row: usize) -> MatmulTensixColumnsView<F> {
+    let values: [F; NUM_MATMUL_TENSIX_COLUMNS] = core::array::from_fn(|c| cols[c][row]);
+    values.into()
+}
+
+/// Flips the final step's round-up bit on cell-final `row` and repairs its dependants,
+/// ending in another cell word. `None` if the row cannot host the forgery.
+pub(crate) fn forge_round_up<F: RichField>(cols: &mut [&mut [F]], row: usize) -> Option<u32> {
+    let v = |x: F| x.to_canonical_u64();
+    let view = view_at(cols, row);
+    let st = &view.steps[1];
+    if view.is_cell_final != F::ONE || view.is_padding != F::ZERO || st.sum_is_zero != F::ZERO || st.round_carry != F::ZERO {
+        return None;
+    }
+    let q = v(st.normalized_lo) | (v(st.normalized_hi) << 16);
+    let round_up = 1 - v(st.round_up);
+    let significand = q + round_up;
+    if significand >= 1 << 24 {
+        return None;
+    }
+    let gap = F::TWO * st.normalized_remainder - st.truncation_power;
+    let slack = if round_up == 1 { gap } else { -gap - F::ONE };
+    let word = (v(st.out_sign) << 31) | (v(st.out_exponent) << 23) | (significand - (1 << 23));
+    let m = &MATMUL_TENSIX_COL_MAP;
+    let step = &m.steps[1];
+    for (col, value) in [
+        (step.round_up, F::from_canonical_u64(round_up)),
+        (step.round_slack, slack),
+        (step.carry_slack_inverse, F::from_canonical_u64((1 << 24) - significand).inverse()),
+        (step.out_significand, F::from_canonical_u64(significand)),
+        (m.cell_result_f32_lo, F::from_canonical_u64(word & 0xFFFF)),
+        (m.cell_result_f32_hi, F::from_canonical_u64(word >> 16)),
+    ] {
+        cols[col][row] = value;
+    }
+    Some(word as u32)
+}
+
+/// Declares that the cell occupying `rows` skips no summand.
+pub(crate) fn forge_no_skips<F: RichField>(cols: &mut [&mut [F]], rows: core::ops::Range<usize>) {
+    let m = &MATMUL_TENSIX_COL_MAP;
+    for col in m.skip_flag.into_iter().chain([m.cell_skips]) {
+        cols[col][rows.clone()].fill(F::ZERO);
+    }
+}

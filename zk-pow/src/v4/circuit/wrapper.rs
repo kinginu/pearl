@@ -106,7 +106,7 @@ use starky::batch_universal::{
 use starky::verifier::eval_columns_at_zeta_and_next;
 
 use super::blake3_stark::columns::{BLAKE3_COL_MAP, NUM_BLAKE3_KNOWN_COLUMNS};
-use super::ctl::{NUM_B200_ALL_TABLES, NUM_H100_ALL_TABLES, NUM_TABLES, Table};
+use super::ctl::{NUM_B200_ALL_TABLES, NUM_H100_ALL_TABLES, NUM_TABLES, NUM_TENSIX_ALL_TABLES, Table};
 use super::driver::{Fp8System, V4_REACHABLE_DEGREE_BITS, fp8_universal_envelope, statement_digest_to_hash_out};
 use crate::v4::api::primitives::Hash256;
 use crate::v4::api::public_params::Device;
@@ -270,7 +270,7 @@ impl Fp8WrapperCircuits {
         let universal = match system.device() {
             Device::H100 => compile_verifier!(NUM_H100_ALL_TABLES),
             Device::B200 => compile_verifier!(NUM_B200_ALL_TABLES),
-            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+            Device::Tensix => compile_verifier!(NUM_TENSIX_ALL_TABLES),
         }?;
 
         // The public-input layout (see the module docs): table public inputs, the degree
@@ -721,7 +721,7 @@ mod tests {
     fn known_openings_match_full_column_evaluation() {
         let zeta = QuadraticExtension([F::from_canonical_u64(17), F::ONE]);
         for fixture in [fixture_job, fixture_job_asym, fixture_job_moe] {
-            for device in [Device::B200, Device::H100] {
+            for device in [Device::B200, Device::H100, Device::Tensix] {
                 let (header, mut plain) = fixture();
                 plain.job.common.device = device;
                 let (_, params) = plain.parse_proof(&header).unwrap();
@@ -744,5 +744,23 @@ mod tests {
                 assert_eq!(&expected[zeta_offset(system) + D..expected.len() - 1], full);
             }
         }
+    }
+
+    /// Both wrapper stages of the Tensix envelope fit their row budgets (the build itself
+    /// only debug-asserts them). `RUST_LOG=info` prints the gate counts.
+    #[test]
+    #[ignore = "compiles the full recursive wrapper; run in release"]
+    fn tensix_wrapper_fits_the_recursion_budget() {
+        use crate::v4::api::primitives::IncompleteBlockHeader;
+        use crate::v4::api::zk::sample_dense_statement_for_device;
+
+        let _ = env_logger::builder().format_timestamp(None).try_init();
+        let params = sample_dense_statement_for_device(Device::Tensix).unwrap();
+        let job = Fp8Job::derive(&params, &IncompleteBlockHeader::zero()).unwrap();
+        let mut timing = TimingTree::default();
+        let preprocessed = job.system.preprocessed_data::<InnerC>(&mut timing);
+        let circuits = Fp8WrapperCircuits::build(&job.system, &preprocessed.cap(), &mut timing).unwrap();
+        assert!(circuits.stage1.common.degree_bits() <= 17, "stage 1 exceeds 2^17 rows");
+        assert!(circuits.stage2.common.degree_bits() <= 13, "stage 2 exceeds 2^13 rows");
     }
 }
