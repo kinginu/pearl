@@ -159,19 +159,12 @@ pub enum Device {
 }
 
 impl Device {
-    /// Devices with a complete STARK backend (verifier cache, CTL tables, prover).
+    /// Devices with a setup in the shipped verifier cache.
     pub const ALL: [Self; 2] = [Self::H100, Self::B200];
 
-    /// Devices whose plain proofs verify; a superset of [`Self::ALL`].
+    /// Every device with plain and STARK verification; a superset of [`Self::ALL`]. Tensix
+    /// proofs verify only against a setup built by the caller: the shipped cache has none.
     pub const ALL_PLAIN: [Self; 3] = [Self::H100, Self::B200, Self::Tensix];
-
-    /// Panic text of the circuit arms a Tensix STARK backend has to replace.
-    pub(crate) const TENSIX_STARK_PENDING: &'static str = "Device::Tensix has no STARK backend yet; only its plain proofs verify";
-
-    /// Whether proofs for this device can be proven and verified in zero knowledge.
-    pub const fn has_stark_backend(self) -> bool {
-        !matches!(self, Self::Tensix)
-    }
 
     /// Base-two logarithm of the protocol noise-to-signal ratio used by
     /// quantization, jackpot-policy thresholds, and their matching AIR

@@ -523,11 +523,6 @@ impl Fp8Job {
     /// (rather than panics) on any job outside the fp8 envelope.
     pub fn derive(params: &PublicParams, proposed_header: &IncompleteBlockHeader) -> Result<Self> {
         params.recheck_admission()?;
-        ensure!(
-            params.common().device.has_stark_backend(),
-            "{:?} statements cannot be proven or verified in zero knowledge yet",
-            params.common().device
-        );
         let (h, w, k, r) = (
             params.h() as usize,
             params.w() as usize,
@@ -982,9 +977,13 @@ mod tests {
         let mut bytes = sample_dense_statement().unwrap().to_bytes();
         // `pB = k(4) | r(2) | Quant(1) | Device(1) | n | hash_idB | w | e`.
         const DEVICE_OFFSET: usize = BlockHeader::SERIALIZED_SIZE + 4 + 2 + 1;
-        bytes[DEVICE_OFFSET] = 2;
-        let error = decode_statement(&bytes).expect_err("unknown device byte must reject");
-        assert!(error.to_string().contains("Device discriminant"), "{error}");
+        for byte in [2, 3, 5, 255] {
+            bytes[DEVICE_OFFSET] = byte;
+            let error = decode_statement(&bytes).expect_err("unknown device byte must reject");
+            assert!(error.to_string().contains("Device discriminant"), "{byte}: {error}");
+        }
+        bytes[DEVICE_OFFSET] = Device::Tensix as u8;
+        assert_eq!(decode_statement(&bytes).unwrap().common().device, Device::Tensix);
     }
 
     /// The compact wire's one prover-supplied slot: the expected-PI builder embeds a legal
@@ -1130,6 +1129,17 @@ mod tests {
         assert_eq!(b200.system.matmul_num_columns(), NUM_MATMUL_B200_COLUMNS);
         assert!(h100.system.committed_lut_tables().contains(&LutTable::ProdAlign15));
         assert!(b200.system.committed_lut_tables().contains(&LutTable::B200Align));
+
+        let tensix = sample_dense_statement_for_device(Device::Tensix).unwrap();
+        let tensix = Fp8Job::derive(&tensix, &IncompleteBlockHeader::zero()).unwrap();
+        assert_eq!(
+            tensix.system.matmul_num_columns(),
+            crate::v4::circuit::matmul_tensix::NUM_MATMUL_TENSIX_COLUMNS
+        );
+        let tables = tensix.system.committed_lut_tables();
+        assert_eq!(tables, crate::v4::circuit::luts::tensix::tensix_lut_tables());
+        assert!(tables.contains(&LutTable::TensixAlign) && tables.contains(&LutTable::TensixShift));
+        assert!(!tables.contains(&LutTable::ProdAlign15) && !tables.contains(&LutTable::B200Align));
     }
 
     #[test]

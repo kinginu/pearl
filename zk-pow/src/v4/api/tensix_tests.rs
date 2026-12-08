@@ -18,7 +18,7 @@ use crate::v4::api::public_params::Device;
 use crate::v4::api::quantization::Fp8E4M3Quant;
 use crate::v4::api::utils::{TENSIX_LANE_PRODUCTS, Tensix, TensixPolicyExponents};
 use crate::v4::api::verify::verify_plain_proof;
-use crate::v4::api::zk::{Fp8Job, Fp8Prover, sample_dense_statement_for_device};
+use crate::v4::api::zk::{Fp8Job, Fp8VerifierCache, sample_dense_statement_for_device};
 use crate::v4::circuit::unpredictability::{budget, grid_exponent_from_binades};
 
 const VECTORS: &str = include_str!("../../../tests/tensix/model_vectors.txt");
@@ -338,24 +338,29 @@ fn device_constants_follow_the_specification() {
     assert_eq!(tensix.liveness_code_shift(), h100.liveness_code_shift());
     assert_eq!(tensix.sigma_encoding_offset(), h100.sigma_encoding_offset());
     assert_eq!(tensix.downscale_g(), h100.downscale_g());
-    assert!(!tensix.has_stark_backend());
-    assert!(Device::ALL.into_iter().all(Device::has_stark_backend));
     assert!(Device::ALL.into_iter().all(|device| Device::ALL_PLAIN.contains(&device)));
     assert!(Device::ALL_PLAIN.contains(&tensix) && !Device::ALL.contains(&tensix));
 }
 
-/// The STARK side has no Tensix arm: every entry fails with an error before circuit code.
+/// A Tensix statement derives a STARK job, but the verifier cache has no Tensix setup and
+/// never compiles one: a published Tensix proof is rejected before it is decoded.
 #[test]
-fn zero_knowledge_entries_reject_tensix_cleanly() {
+fn tensix_derives_a_stark_statement_and_rejects_without_a_cached_setup() {
     let statement = sample_dense_statement_for_device(Device::Tensix).unwrap();
-    let error = Fp8Job::derive(&statement, &IncompleteBlockHeader::zero())
-        .err()
-        .expect("no backend");
+    let job = Fp8Job::derive(&statement, &IncompleteBlockHeader::zero()).unwrap();
+    assert_eq!(job.system.device(), Device::Tensix);
+
+    let proposed = IncompleteBlockHeader {
+        prev_block: statement.ancestor_header().block_hash(),
+        ..IncompleteBlockHeader::zero()
+    };
+    let error = Fp8VerifierCache::default()
+        .verify_block(&proposed, &[], &statement.to_bytes(), &[])
+        .expect_err("no cached Tensix setup");
     assert!(
-        error.to_string().contains("cannot be proven or verified in zero knowledge"),
-        "{error}"
+        error.to_string().contains("no cached fp8 verifier setup for Tensix"),
+        "{error:#}"
     );
-    assert!(Fp8Prover::setup(Device::Tensix).is_err());
     assert!(crate::v4::api::cpu_b::DeviceArithmetic::for_device(Device::Tensix).is_err());
     for device in Device::ALL {
         let arithmetic = crate::v4::api::cpu_b::DeviceArithmetic::for_device(device).unwrap();

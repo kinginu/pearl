@@ -89,6 +89,110 @@ fn hopper_api_roundtrips_minimum_k_and_partial_window() {
     }
 }
 
+/// Tensix through parse -> derive -> prove -> verify on a setup built on the fly (no cached
+/// verifier exists for it): the square, `k % 32` and padded-geometry fixtures, then the
+/// rejection surface of `api_roundtrip_and_tamper_rejection`.
+#[test]
+fn tensix_api_roundtrips_and_rejects_tampering() {
+    let mut jobs = [fixture_job(), fixture_job_k32(), fixture_job_asym()];
+    for (_, plain) in &mut jobs {
+        plain.job.common.device = Device::Tensix;
+    }
+
+    let mut timing = TimingTree::default();
+    let setup = Fp8ProverSetup::build(Device::Tensix, &mut timing).expect("Tensix prover setup");
+    assert_eq!(setup.device, Device::Tensix);
+
+    for (index, (header, plain)) in jobs.into_iter().enumerate() {
+        let (_, params) = plain.parse_proof(&header).expect("Tensix fixture must parse");
+        assert_eq!(params.common().device, Device::Tensix, "the wire byte must parse back");
+        let (public, proof) =
+            zk_prove_plain_proof_fp8(&header, &plain, &setup, &mut timing).expect("Tensix proving must succeed");
+        verify_fp8_block(&public, &header, &proof, &setup, None).expect("Tensix proof must verify");
+        if index != 0 {
+            continue;
+        }
+
+        let mut bad_public = public.clone();
+        bad_public.set_hash_jackpot({
+            let mut h = bad_public.hash_jackpot();
+            h[0] ^= 1;
+            h
+        });
+        assert!(verify_fp8_block(&bad_public, &header, &proof, &setup, None).is_err());
+
+        let job = Fp8Job::derive(&public, &header).unwrap();
+        let mut tampered = proof.clone();
+        tampered.0.public_inputs[job.system.main_table_positions()[Table::Scale as usize]][K_PUBLIC_INPUT] += F::ONE;
+        assert!(verify_fp8_block(&public, &header, &tampered, &setup, None).is_err());
+
+        let mut tampered = proof.clone();
+        tampered.0.proof.openings[0].local_values[0] += F::ONE.into();
+        assert!(verify_fp8_block(&public, &header, &tampered, &setup, None).is_err());
+
+        // The statement relabelled to a cached device no longer matches the proof.
+        for device in Device::ALL {
+            let mut relabeled = public.clone();
+            relabeled.set_device_for_test(device);
+            assert!(
+                verify_fp8_block(&relabeled, &header, &proof, &setup, None).is_err(),
+                "a Tensix proof verified as {device:?}"
+            );
+        }
+    }
+}
+
+/// A wrapped proof is bound to its device's setup: a Tensix proof fails under the Hopper
+/// setup and a Hopper proof under the Tensix one, and a cache without a Tensix entry
+/// rejects a Tensix statement without compiling anything.
+#[test]
+#[ignore = "exceeds the safe memory budget of an 8 GiB CI runner; run explicitly on a larger machine"]
+fn tensix_proof_rejects_under_another_device() {
+    let mut timing = TimingTree::default();
+    let mut prover = Fp8Prover::setup_with_timing(Device::Tensix, &mut timing).expect("fp8 setup");
+    let mut cache = Fp8VerifierCache::default();
+    let mut published = Vec::new();
+    for device in [Device::Tensix, Device::H100] {
+        let (header, mut plain) = fixture_job();
+        plain.job.common.device = device;
+        let (public_data, proof_data) = prover
+            .prove_with_timing(&header, &plain, &mut timing)
+            .expect("wrapped proving must succeed");
+        let statement = decode_statement(&public_data).expect("public data must decode");
+        cache.insert(
+            device,
+            Fp8Verifier::generate(&statement, &header, &mut timing).expect("verifier-side setup"),
+        );
+        published.push((device, header, plain.ancestor_chain, statement, public_data, proof_data));
+    }
+    for (device, header, chain, statement, public_data, proof_data) in &published {
+        cache
+            .verify_block(header, chain, public_data, proof_data)
+            .unwrap_or_else(|e| panic!("{device:?} proof must verify under its own setup: {e:#}"));
+        let other = if *device == Device::Tensix { Device::H100 } else { Device::Tensix };
+        let mut relabeled = statement.clone();
+        relabeled.set_device_for_test(other);
+        assert!(
+            cache
+                .verify_block(header, chain, &relabeled.to_bytes(), proof_data)
+                .is_err(),
+            "a {device:?} proof verified through the {other:?} setup"
+        );
+    }
+
+    let (_, header, chain, _, public_data, proof_data) = &published[0];
+    println!("Tensix compact proof: {} bytes", proof_data.len());
+    let mut cached_devices = Fp8VerifierCache::default();
+    cached_devices.insert(Device::H100, cache.get(Device::H100).expect("inserted above").clone());
+    let error = cached_devices
+        .verify_block(header, chain, public_data, proof_data)
+        .expect_err("a cache without the Tensix setup must reject");
+    assert!(
+        error.to_string().contains("no cached fp8 verifier setup"),
+        "unexpected error: {error:#}"
+    );
+}
+
 /// Writes `σ̂(76) ‖ u32le public_data_len ‖ public_data ‖ u8 chain_len ‖ chain(108 each,
 /// parent first) ‖ proof_data` per device; σ_d itself rides inside `public_data`.
 pub(super) fn regenerate_go_fixture() {
@@ -98,7 +202,7 @@ pub(super) fn regenerate_go_fixture() {
         let (header, mut plain) = match device {
             Device::H100 => fixture_job_k32(),
             Device::B200 => fixture_job(),
-            Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+            Device::Tensix => unreachable!("the Go fixtures cover the cached devices only"),
         };
         plain.job.common.device = device;
         let (public_data, proof_data) = prover.prove(&header, &plain).expect("wrapped proving must succeed");
@@ -297,6 +401,7 @@ fn wrapped_devices_roundtrip_through_embedded_cache() {
         relabeled.set_device_for_test(match device {
             Device::H100 => Device::B200,
             Device::B200 => Device::H100,
+            Device::Tensix => unreachable!("the embedded cache holds the cached devices only"),
         });
         assert!(
             cache
@@ -312,7 +417,7 @@ fn wrapped_devices_roundtrip_through_embedded_cache() {
 #[test]
 #[ignore = "exceeds the safe memory budget of an 8 GiB CI runner; run explicitly on a larger machine"]
 fn wrapped_api_roundtrip_and_tamper_rejection() {
-    for device in [Device::H100, Device::B200] {
+    for device in [Device::H100, Device::B200, Device::Tensix] {
         check_wrapped_api_roundtrip_and_tamper_rejection(device);
     }
 }

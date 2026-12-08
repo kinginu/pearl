@@ -48,7 +48,10 @@ pub unsafe extern "C" fn mine_v4(
     }
     let result = catch_panic(|| -> Result<()> {
         let device = Device::try_from(device)?;
-        ensure!(device.has_stark_backend(), "{device:?} proofs cannot be ZK-proven yet");
+        ensure!(
+            Device::ALL.contains(&device),
+            "{device:?} has no setup in the shipped verifier cache"
+        );
         // SAFETY: the caller supplies headers of the documented fixed wire sizes.
         let header =
             IncompleteBlockHeader::from_bytes(slice::from_raw_parts(block_header, IncompleteBlockHeader::SERIALIZED_SIZE))?;
