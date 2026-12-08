@@ -37,7 +37,7 @@ type Row = [F; NUM_MATMUL_TENSIX_COLUMNS];
 
 /// Literal port of `pip/tensix_replay.rs` (the replay verified against silicon), unchanged
 /// apart from visibility.
-#[allow(dead_code)]
+#[allow(dead_code, clippy::manual_is_multiple_of)]
 mod reference_port {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct RejectedOperand(pub u8);
@@ -1000,6 +1000,7 @@ fn strip(codes: &[u8]) -> OperandStrip {
 }
 
 /// Runs the three implementations on one tile and asserts agreement.
+#[allow(clippy::too_many_arguments)]
 fn check_tile(
     label: &str,
     a: &[u8],
@@ -1157,12 +1158,12 @@ pub(crate) fn run_tile_fuzz(tiles: usize, seed: u64, max_rows: usize, batch_rows
             })
             .collect();
 
-        // Batched lookup walk over the concatenated traces. The multiset balance check runs on a
+        // Batched lookup walk over the concatenated traces (their length need not be a power of two). The multiset balance check runs on a
         // leading sub-batch: its checker expands every multiplicity (capped at 2^24).
         let ctl = batch_index.is_multiple_of(ctl_every);
         let mut counts = TensixLookupCounts::default();
         let mut stats = Stats::default();
-        let mut columns: Vec<Vec<F>> = vec![Vec::with_capacity(rows); NUM_MATMUL_TENSIX_COLUMNS];
+        let mut columns: Vec<Vec<F>> = vec![Vec::new(); NUM_MATMUL_TENSIX_COLUMNS];
         let mut ctl_part: Option<(Vec<Vec<F>>, TensixLookupCounts)> =
             ctl.then(|| (vec![Vec::new(); NUM_MATMUL_TENSIX_COLUMNS], TensixLookupCounts::default()));
         let pis = results[0].pis.clone();
@@ -1181,11 +1182,11 @@ pub(crate) fn run_tile_fuzz(tiles: usize, seed: u64, max_rows: usize, batch_rows
                 dst.extend(src);
             }
         }
-        let polys: Vec<PolynomialValues<F>> = columns.into_iter().map(PolynomialValues::new).collect();
+        let polys: Vec<PolynomialValues<F>> = columns.into_iter().map(|values| PolynomialValues { values }).collect();
         let name = format!("batch {batch_index} (tiles {}..{next})", next - ids.len());
         check_lookups_against_tables(polys, &pis, &counts, false, &name);
         if let Some((part, part_counts)) = ctl_part {
-            let polys: Vec<PolynomialValues<F>> = part.into_iter().map(PolynomialValues::new).collect();
+            let polys: Vec<PolynomialValues<F>> = part.into_iter().map(|values| PolynomialValues { values }).collect();
             check_lookups_against_tables(polys, &pis, &part_counts, true, &format!("{name}, balance sub-batch"));
         }
         total.merge(&stats);
@@ -1280,7 +1281,7 @@ fn greedy_products(target: u64, unit_exp: i64) -> Vec<(u8, u8)> {
             products.push((value18(x) * value18(y), x, y));
         }
     }
-    products.sort_unstable_by(|p, q| q.0.cmp(&p.0));
+    products.sort_unstable_by_key(|p| core::cmp::Reverse(p.0));
     let mut rest = (target as u128) << (unit_exp + 18) as u32;
     let unit = 1u128 << (unit_exp + 18) as u32;
     let mut out = Vec::new();
@@ -1337,6 +1338,7 @@ fn mutate(a: &mut [u8], b: &mut [u8], rng: &mut SplitMix64, palette: &[u8]) {
 }
 
 /// Hill-climbs `objective` (larger is better) over single cells of length `k`.
+#[allow(clippy::too_many_arguments)]
 fn hill_climb(
     name: &str,
     k: usize,

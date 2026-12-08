@@ -586,7 +586,8 @@ fn run_relabel(per_device: &[(Device, usize)], grind_bits: u32, seed: u64) -> Re
         .iter()
         .flat_map(|&(device, count)| (0..count as u64).map(move |i| (device, seed + 1000 * device as u64 + i)))
         .collect();
-    let results: Vec<(Device, u64, Vec<(Device, String)>)> = jobs
+    type Outcome = (Device, u64, Vec<(Device, String)>);
+    let results: Vec<Outcome> = jobs
         .par_iter()
         .map(|&(device, job_seed)| {
             let (_, header, plain, attempts) = mine_original(device, job_seed, grind_bits);
