@@ -544,3 +544,33 @@ fn tensix_lut_precommitment_commits_all_tables_once() {
         assert_eq!(verifier_view.cap, data.cap(), "the consensus cap round-trips");
     }
 }
+
+// ==================================================================================================
+// Consensus pins
+// ==================================================================================================
+
+/// Pins the committed contents of both Tensix tables, which a pinned Tensix setup commits to.
+/// The table order is pinned by `tensix_table_list_is_consistent`.
+#[test]
+fn tensix_committed_table_contents_are_pinned() {
+    use sha2::{Digest, Sha256};
+
+    let digest = |table: LutTable| {
+        let mut hasher = Sha256::new();
+        for column in lut_precommitted_values::<F>(table) {
+            hasher.update((column.len() as u64).to_le_bytes());
+            for value in column {
+                hasher.update(value.to_canonical_u64().to_le_bytes());
+            }
+        }
+        format!("{:x}", hasher.finalize())
+    };
+    assert_eq!(
+        digest(ALIGN),
+        "8944c49f62cd3f4a902e7f75d210e76000988c6dde34b1b92a88259b9149789f"
+    );
+    assert_eq!(
+        digest(SHIFT),
+        "24b16083731bebca50e03f8a8861cbd6692ce364b22dc690c0686fca369ec822"
+    );
+}

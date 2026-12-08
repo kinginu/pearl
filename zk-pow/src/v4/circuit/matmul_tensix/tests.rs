@@ -1014,3 +1014,37 @@ fn tampered_cells_break_constraints() {
         );
     }
 }
+
+// ==================================================================================================
+// Consensus pins: the column layout and the lookup inventory order a Tensix setup commits to
+// ==================================================================================================
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// Pins every column's name and offset, in declaration order.
+#[test]
+fn column_layout_is_pinned() {
+    let layout = format!("{MATMUL_TENSIX_COL_MAP:?}");
+    assert_eq!(
+        sha256_hex(&layout),
+        "35b17710731c4d255aa093def12d80e15accadc85c660f23a6a8c9d1f55b0fe4",
+        "{layout}"
+    );
+}
+
+/// Pins the lookup inventory in push order: each lookup's table, key, value and filter
+/// expressions. The order fixes the looking columns and helper columns of the batch proof.
+#[test]
+fn lookup_inventory_is_pinned() {
+    let inventory: String = matmul_tensix_lut_lookups::<F>()
+        .iter()
+        .map(|lookup| format!("{lookup:?}\n"))
+        .collect();
+    assert_eq!(
+        sha256_hex(&inventory),
+        "a583d657c3946e7fb0c079834db610e1ee34dfb9b904b36ea0df59f8357e7d88"
+    );
+}
