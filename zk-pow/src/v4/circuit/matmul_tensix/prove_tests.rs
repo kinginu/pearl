@@ -8,6 +8,7 @@
 //! The `#[ignore]` tests are measurements, driven by `TENSIX_PROVE_SHAPE=h,w,k`,
 //! `TENSIX_PROVE_DEVICE=tensix|b200|h100` and `TENSIX_PROVE_TRACE_ONLY` (skip the proof).
 
+use core::borrow::Borrow;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -15,7 +16,7 @@ use plonky2::field::extension::{Extendable, FieldExtension};
 use plonky2::field::goldilocks_field::GoldilocksField;
 use plonky2::field::packed::PackedField;
 use plonky2::field::polynomial::PolynomialValues;
-use plonky2::field::types::Field;
+use plonky2::field::types::{Field, PrimeField64};
 use plonky2::hash::hash_types::RichField;
 use plonky2::plonk::circuit_builder::CircuitBuilder;
 use plonky2::plonk::config::PoseidonGoldilocksConfig;
@@ -32,14 +33,16 @@ use starky::stark::Stark;
 use super::columns::*;
 use super::ctl::matmul_tensix_lut_lookups;
 use super::forgery::{forge_no_skips, forge_round_up};
-use super::stark::MatmulStarkTensix;
+use super::stark::{LANE_ANCHOR_GRID_OFFSET, LANE_EXPONENT_OFFSET, MAX_OUT_EXPONENT, MatmulStarkTensix, OUTPUT_BINADE_OFFSET};
 use super::tests::reference::{self, SplitMix64};
 use super::tests::{check_lookup, codes, policy_census, test_lambdas, to_u64};
-use super::witness::{TensixFill, TensixLookupCounts, TensixWitness};
+use super::witness::{TensixFill, TensixWitness};
 use crate::v4::circuit::config::v4_stark_config;
 use crate::v4::circuit::luts::LutTable;
+use crate::v4::circuit::luts::tensix::TENSIX_ALIGN_SLOTS;
 use crate::v4::circuit::matmul_b200_stark::MatmulStarkB200;
 use crate::v4::circuit::matmul_h100::MatmulStarkH100;
+use crate::v4::circuit::unpredictability::SKIP_THRESHOLD_OFFSET;
 
 const D: usize = 2;
 type F = GoldilocksField;
@@ -158,14 +161,177 @@ fn prove_and_verify(program: &S, trace: Trace) -> Outcome {
 // Trace helpers
 // ==================================================================================================
 
-fn witness_for(program: &S, a: &[u8], b: &[u8], count_lookups: bool) -> TensixWitness<F> {
+fn witness_for(program: &S, a: &[u8], b: &[u8]) -> TensixWitness<F> {
     program.generate_witness(
         a,
         b,
         &test_lambdas(program.h * program.k, LAMBDA_SEED_A),
         &test_lambdas(program.w * program.k, LAMBDA_SEED_B),
-        count_lookups,
     )
+}
+
+// ==================================================================================================
+// Lookup multiplicities, written out by hand: cross-checks the declared inventory
+// ==================================================================================================
+
+/// Multiplicity of every key the trace looks up, per committed table. Padding rows included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TensixLookupCounts {
+    /// TENSIXALIGN, indexed by the key `code_a + 2^8 code_b + 2^16 shift`.
+    tensix_align: Vec<u64>,
+    /// TENSIXSHIFT, indexed by the key.
+    tensix_shift: Vec<u64>,
+    /// WIDTH32, indexed by the key (entry 0 is unused).
+    width32: Vec<u64>,
+    /// BYTES2, indexed by `key_0 + 2^8 key_1`.
+    bytes2: Vec<u64>,
+    /// RANGE16, indexed by the key.
+    range16: Vec<u64>,
+    /// Lookups whose key is outside its table; 0 for every trace this module generates.
+    out_of_domain: u64,
+}
+
+impl Default for TensixLookupCounts {
+    fn default() -> Self {
+        Self {
+            tensix_align: vec![0; (TENSIX_ALIGN_SLOTS as usize) << 16],
+            tensix_shift: vec![0; 256],
+            width32: vec![0; 33],
+            bytes2: vec![0; 1 << 16],
+            range16: vec![0; 1 << 16],
+            out_of_domain: 0,
+        }
+    }
+}
+
+fn bump(table: &mut [u64], out_of_domain: &mut u64, key: u64, weight: u64) {
+    match table.get_mut(key as usize) {
+        Some(slot) => *slot += weight,
+        None => *out_of_domain += weight,
+    }
+}
+
+impl TensixLookupCounts {
+    /// Total number of lookup instances counted.
+    fn total(&self) -> u64 {
+        [
+            &self.tensix_align,
+            &self.tensix_shift,
+            &self.width32,
+            &self.bytes2,
+            &self.range16,
+        ]
+        .into_iter()
+        .flatten()
+        .sum::<u64>()
+            + self.out_of_domain
+    }
+
+    fn range16(&mut self, key: u64, weight: u64) {
+        bump(&mut self.range16, &mut self.out_of_domain, key, weight);
+    }
+
+    fn term(&mut self, t: &TermView<F>, weight: u64) {
+        let v = |x: F| x.to_canonical_u64();
+        self.range16(v(t.value_lo), weight);
+        self.range16(v(t.value_hi) << 3, weight);
+        self.range16(v(t.remainder_lo), weight);
+        self.range16(v(t.remainder_hi) << 2, weight);
+        self.range16(v(t.remainder_bound_lo), weight);
+        self.range16(v(t.remainder_bound_hi) << 2, weight);
+    }
+
+    /// Adds `weight` copies of one row's lookups: the native form of
+    /// `super::ctl::matmul_tensix_lut_lookups`. A negative key wraps and counts as out of domain.
+    fn count_row(&mut self, row: &MatmulTensixColumnsView<F>, weight: u64) {
+        let v = |x: F| x.to_canonical_u64();
+        let e_cell = v(row.e_cell);
+
+        for i in 0..GROUP_WIDTH {
+            let shift = v(row.lanes[lane_of(i)].anchor).wrapping_sub(v(row.product_exponents[i]));
+            let key = if shift < TENSIX_ALIGN_SLOTS {
+                v(row.operand_codes_a[i]) | (v(row.operand_codes_b[i]) << 8) | (shift << 16)
+            } else {
+                u64::MAX
+            };
+            bump(&mut self.tensix_align, &mut self.out_of_domain, key, weight);
+        }
+        for pair in row.product_binades.chunks(2) {
+            let keys = [e_cell.wrapping_sub(v(pair[0])), e_cell.wrapping_sub(v(pair[1]))];
+            let key = if keys[0] < 256 && keys[1] < 256 {
+                keys[0] | (keys[1] << 8)
+            } else {
+                u64::MAX
+            };
+            bump(&mut self.bytes2, &mut self.out_of_domain, key, weight);
+        }
+
+        for l in 0..LANES_PER_ROW {
+            let lane = &row.lanes[l];
+            let (anchor, live, grid) = (v(lane.anchor), v(lane.live), v(lane.grid));
+            let common = v(row.steps[l / 2].common_exponent);
+            self.range16(anchor.wrapping_sub(live), weight);
+            let shift_key = common.wrapping_sub(anchor + LANE_EXPONENT_OFFSET * live);
+            bump(&mut self.tensix_shift, &mut self.out_of_domain, shift_key, weight);
+            self.term(&row.lane_terms[l], weight);
+            self.range16(grid.wrapping_sub(e_cell), weight);
+            self.range16(grid.wrapping_sub(anchor + LANE_ANCHOR_GRID_OFFSET * live), weight);
+        }
+
+        for s in 0..STEPS_PER_ROW {
+            let st = &row.steps[s];
+            let de = if s == 0 {
+                v(row.acc_in_exponent)
+            } else {
+                v(row.steps[0].out_exponent)
+            };
+            let shift_key = v(st.common_exponent).wrapping_sub(de);
+            bump(&mut self.tensix_shift, &mut self.out_of_domain, shift_key, weight);
+            self.term(&st.acc_term, weight);
+            let out_exponent = v(st.out_exponent);
+            self.range16(v(st.normalized_lo), weight);
+            self.range16(v(st.normalized_hi), weight);
+            self.range16(v(st.normalized_remainder), weight);
+            self.range16(MAX_OUT_EXPONENT.wrapping_sub(out_exponent), weight);
+            if st.sum_is_zero == F::ZERO {
+                // Key 0 is outside WIDTH32's domain although the count vector has a slot for it.
+                let width = v(st.sum_width);
+                let width_key = if width == 0 { u64::MAX } else { width };
+                bump(&mut self.width32, &mut self.out_of_domain, width_key, weight);
+                self.range16((v(st.normalized_hi) << 9).wrapping_sub(128 << 9), weight);
+                let trunc = v(st.truncation_power);
+                self.range16(trunc.wrapping_sub(1 + v(st.normalized_remainder)), weight);
+                self.range16(v(st.round_slack), weight);
+                self.range16(e_cell.wrapping_sub(out_exponent + OUTPUT_BINADE_OFFSET), weight);
+            }
+        }
+
+        self.range16(v(row.cell_result_f32_lo), weight);
+        self.range16(v(row.cell_result_f32_hi), weight);
+
+        if row.cell_nonzero == F::ONE {
+            for i in 0..GROUP_WIDTH {
+                if row.skip_flag[i] == F::ZERO {
+                    let score = v(row.lambda_a[i]) + v(row.lambda_b[i]);
+                    let threshold = 128 * v(row.lanes[lane_of(i)].grid) + SKIP_THRESHOLD_OFFSET;
+                    self.range16(score.wrapping_sub(threshold), weight);
+                }
+            }
+        }
+    }
+}
+
+/// The multiplicities of a column-major trace, row by row with [`TensixLookupCounts::count_row`].
+fn trace_counts(columns: &[Vec<F>]) -> TensixLookupCounts {
+    let mut counts = TensixLookupCounts::default();
+    let mut row = [F::ZERO; NUM_MATMUL_TENSIX_COLUMNS];
+    for r in 0..columns[0].len() {
+        for (value, column) in row.iter_mut().zip(columns) {
+            *value = column[r];
+        }
+        counts.count_row(row.borrow(), 1);
+    }
+    counts
 }
 
 fn polys(columns: Vec<Vec<F>>) -> Trace {
@@ -335,7 +501,7 @@ fn direct_fill_matches_row_major_trace() {
         let la = test_lambdas(h * k, LAMBDA_SEED_A);
         let lb = test_lambdas(w * k, LAMBDA_SEED_B);
         let (rows, pis) = program.generate_trace(&a, &b, &la, &lb);
-        let witness = program.generate_witness(&a, &b, &la, &lb, true);
+        let witness = program.generate_witness(&a, &b, &la, &lb);
         assert_eq!(witness.public_inputs, pis);
         assert_eq!(witness.columns.len(), NUM_MATMUL_TENSIX_COLUMNS);
         for (c, column) in witness.columns.iter().enumerate() {
@@ -357,9 +523,9 @@ fn direct_fill_matches_row_major_trace() {
 
         let trace = polys(witness.columns.clone());
         check_fill_outputs(&program, &a, &b, &witness.fill, &trace);
-        let counted = witness.fill.lookups.as_ref().unwrap();
+        let counted = trace_counts(&witness.columns);
         assert_eq!(counted.out_of_domain, 0);
-        assert_eq!(counted, &inventory_counts(&program, &trace), "{h}x{w}x{k}: multiplicities");
+        assert_eq!(counted, inventory_counts(&program, &trace), "{h}x{w}x{k}: multiplicities");
         assert!(counted.total() <= (matmul_tensix_lut_lookups::<F>().len() * rows.len()) as u64);
     }
 }
@@ -426,7 +592,7 @@ fn random_tiles_match_replay_and_census() {
     for t in 0..TILES {
         let (program, a, b, family) = random_tile(t);
         let (h, w, k) = (program.h, program.w, program.k);
-        let witness = witness_for(&program, &a, &b, true);
+        let witness = witness_for(&program, &a, &b);
         let trace = polys(witness.columns.clone());
         check_fill_outputs(&program, &a, &b, &witness.fill, &trace);
         let label = format!("tile {t} ({h}x{w}x{k}, family {family})");
@@ -434,7 +600,7 @@ fn random_tiles_match_replay_and_census() {
         assert!(bad.is_empty(), "{label}: constraint rows {:?}", &bad[..bad.len().min(8)]);
         let failures = lookup_failures(&program, &trace);
         assert!(failures.is_empty(), "{label}: {:?}", &failures[..failures.len().min(8)]);
-        assert_eq!(witness.fill.lookups.as_ref().unwrap().out_of_domain, 0, "{label}");
+        assert_eq!(trace_counts(&witness.columns).out_of_domain, 0, "{label}");
 
         let words = &witness.fill.cell_words;
         match family {
@@ -480,7 +646,7 @@ fn small_tile() -> (S, Vec<u8>, Vec<u8>) {
 #[test]
 fn standalone_proof_verifies() {
     let (program, a, b) = small_tile();
-    let witness = witness_for(&program, &a, &b, false);
+    let witness = witness_for(&program, &a, &b);
     let trace = polys(witness.columns);
     assert!(constraint_violations(&program, &trace).is_empty());
     let stark = Standalone(program.clone());
@@ -514,7 +680,7 @@ type Tamper = (&'static str, usize, usize, fn(F) -> F);
 #[test]
 fn tampered_traces_are_rejected() {
     let (program, a, b) = small_tile();
-    let honest = polys(witness_for(&program, &a, &b, false).columns);
+    let honest = polys(witness_for(&program, &a, &b).columns);
     let (inner, last) = tamper_rows(&program, &honest);
     let m = &MATMUL_TENSIX_COL_MAP;
     let flip = |x: F| F::ONE - x;
@@ -546,7 +712,7 @@ fn tampered_traces_are_rejected() {
 #[test]
 fn lookup_bound_forgeries_need_the_lookup_argument() {
     let (program, a, b) = small_tile();
-    let honest = polys(witness_for(&program, &a, &b, false).columns);
+    let honest = polys(witness_for(&program, &a, &b).columns);
     assert!(lookup_failures(&program, &honest).is_empty());
     let m = &MATMUL_TENSIX_COL_MAP;
     let rpc = program.rows_per_cell();
@@ -643,7 +809,7 @@ fn standalone_proof_measurement() {
     match device.as_str() {
         "tensix" => {
             let program = S::new(h, w, k);
-            let witness = program.generate_witness(&a, &b, &la, &lb, false);
+            let witness = program.generate_witness(&a, &b, &la, &lb);
             let trace_s = start.elapsed().as_secs_f64();
             let pis = witness.public_inputs;
             measure(&device, shape, program, polys(witness.columns), &pis, trace_s);
@@ -688,13 +854,13 @@ fn large_trace_is_honest() {
     let a: Vec<u8> = (0..h * k).map(|_| family_byte(family, rng.next())).collect();
     let b: Vec<u8> = (0..w * k).map(|_| family_byte(family, rng.next())).collect();
     let start = Instant::now();
-    let TensixWitness { columns, fill, .. } = witness_for(&program, &a, &b, true);
+    let TensixWitness { columns, fill, .. } = witness_for(&program, &a, &b);
     let fill_s = start.elapsed().as_secs_f64();
-    let counts = fill.lookups.clone().unwrap();
+    let counts = trace_counts(&columns);
     let trace = polys(columns);
     let rows = trace[0].len();
     println!(
-        "SCALE h={h} w={w} k={k} family={family} rows={rows} fill_with_counts_s={fill_s:.3} lookups={} out_of_domain={}",
+        "SCALE h={h} w={w} k={k} family={family} rows={rows} fill_s={fill_s:.3} lookups={} out_of_domain={}",
         counts.total(),
         counts.out_of_domain
     );

@@ -149,7 +149,8 @@ pub fn tensix_lut_tables() -> Vec<LutTable> {
 }
 
 /// The tables the Tensix matmul AIR itself reads, in [`tensix_lut_tables`] order.
-pub const TENSIX_MATMUL_LUT_TABLES: [LutTable; 5] = [
+#[cfg(test)]
+pub(crate) const TENSIX_MATMUL_LUT_TABLES: [LutTable; 5] = [
     LutTable::Range16,
     LutTable::Bytes2,
     LutTable::TensixAlign,

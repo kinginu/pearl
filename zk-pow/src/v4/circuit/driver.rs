@@ -1757,13 +1757,15 @@ mod tests {
             "diverging expected public input accepted"
         );
 
-        if system.device() != Device::H100 {
-            let mut tampered = proof.clone();
-            let position = system.main_table_positions()[Table::Scale as usize];
-            tampered.public_inputs[position][super::super::scale_stark::columns::MINIMUM_NOISE_COVERAGE_PRODUCT_PUBLIC_INPUT] -=
-                F::ONE;
-            assert!(rejects(&mut system, &tampered, &fx.public_inputs, &cap, STATEMENT_DIGEST));
-        }
+        // Every device's Scale table publishes the minimum noise-coverage product.
+        let mut tampered = proof.clone();
+        let position = system.main_table_positions()[Table::Scale as usize];
+        tampered.public_inputs[position][super::super::scale_stark::columns::MINIMUM_NOISE_COVERAGE_PRODUCT_PUBLIC_INPUT] -=
+            F::ONE;
+        assert!(
+            rejects(&mut system, &tampered, &fx.public_inputs, &cap, STATEMENT_DIGEST),
+            "tampered noise-coverage minimum accepted"
+        );
 
         // A wrong consensus LUT cap is rejected (Fiat-Shamir and FRI both diverge).
         let mut bad_cap = cap.clone();

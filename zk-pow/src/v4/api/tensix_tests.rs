@@ -362,15 +362,6 @@ fn tensix_derives_a_stark_statement_and_rejects_without_a_cached_setup() {
         error.to_string().contains("no cached fp8 verifier setup for Tensix"),
         "{error:#}"
     );
-    assert!(crate::v4::api::cpu_b::DeviceArithmetic::for_device(Device::Tensix).is_err());
-    for device in Device::ALL {
-        let arithmetic = crate::v4::api::cpu_b::DeviceArithmetic::for_device(device).unwrap();
-        let window_bits = if device == Device::H100 { 14 } else { 26 };
-        assert_eq!(
-            (arithmetic.window_bits, arithmetic.strip_g),
-            (window_bits, device.downscale_g())
-        );
-    }
 }
 
 // ---- The jackpot policy against its Python port ----
@@ -770,7 +761,7 @@ fn assert_air_matches_plaintext(name: &str, a: &OperandStrip, b: &OperandStrip, 
 
     let program = MatmulStarkTensix::<F, 2>::new(h, w, k);
     let rows_per_cell = program.rows_per_cell();
-    let witness = program.generate_witness(codes_a, codes_b, la, lb, false);
+    let witness = program.generate_witness(codes_a, codes_b, la, lb);
     assert_eq!(witness.fill.cell_words, tile, "{name}: direct fill cell words");
     assert_eq!(witness.fill.census.cell_skips, cell_skips, "{name}: direct fill skips");
     for (row, lanes) in witness.fill.census.lane_grids.iter().enumerate() {

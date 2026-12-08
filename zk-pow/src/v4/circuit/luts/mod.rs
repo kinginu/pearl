@@ -62,7 +62,9 @@ pub use stark::{
     TensixShiftStark, Width16Stark, Width32Stark, WidthNormStark, Xor8Stark, generate, lut_precommitted_values,
     lut_preprocessed_data, lut_preprocessed_inputs, lut_trace,
 };
-pub use tensix::{NUM_TENSIX_ALL_TABLES, NUM_TENSIX_LUT_TABLES, TENSIX_MATMUL_LUT_TABLES, tensix_lut_tables};
+#[cfg(test)]
+pub(crate) use tensix::TENSIX_MATMUL_LUT_TABLES;
+pub use tensix::{NUM_TENSIX_ALL_TABLES, NUM_TENSIX_LUT_TABLES, tensix_lut_tables};
 pub use witness::{LutChecker, LutMultiplicities};
 
 /// The consensus lookup tables (every AIR lookup, range checks included,

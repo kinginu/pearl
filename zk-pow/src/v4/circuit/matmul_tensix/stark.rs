@@ -91,12 +91,10 @@ use super::columns::{
 use crate::v4::circuit::luts::tensix::SHIFT_CAP;
 #[cfg(test)]
 pub(crate) use crate::v4::circuit::luts::tensix::tensix_align_row;
-pub(crate) use crate::v4::circuit::luts::tensix::{
-    PRODUCT_EXPONENT_BIAS, TENSIX_ALIGN_SLOTS, TensixProduct, bit_length, tensix_shift_power,
-};
+pub(crate) use crate::v4::circuit::luts::tensix::{PRODUCT_EXPONENT_BIAS, TensixProduct, bit_length, tensix_shift_power};
 use crate::v4::circuit::matmul_b200_stark::stark::{MatmulScheduleView, eval_matmul_schedule_constraints};
 use crate::v4::circuit::trace_padding::trace_padded_height;
-use crate::v4::circuit::unpredictability::skip;
+use crate::v4::circuit::unpredictability::{GRID_EXPONENT_BIAS, skip};
 use crate::v4::circuit::utils::evaluator::Evaluator;
 use crate::v4::circuit::utils::native_evaluator::NativeEvaluator;
 use crate::v4::circuit::utils::symbolic_evaluator::SymbolicEvaluator;
@@ -113,13 +111,10 @@ const _: () = assert!((LANE_WIDTH as u64 * MAX_PRODUCT) << LANE_TERM_LIFT < 1 <<
 pub(crate) const TERM_VALUE_OFFSET: i64 = 1 << 28;
 /// A nonzero step output with FP32 exponent field `R` has binade `R - 127 + 139 = R + 12`.
 pub(crate) const OUTPUT_BINADE_OFFSET: u64 = 12;
-/// Exact lane-anchor census: `E_GRID_L = max(M_L - 10 + 157, E_CELL)` with `M_L = anchor - 19`.
-pub(crate) const LANE_ANCHOR_GRID_OFFSET: u64 = 157 - 10 - PRODUCT_EXPONENT_BIAS as u64;
-// The census window in the offset above is the device's, which the plaintext policy reads.
-const _: () = assert!(
-    LANE_ANCHOR_GRID_OFFSET
-        == 157 - crate::v4::api::public_params::Device::Tensix.fp8_window_bits() as u64 - PRODUCT_EXPONENT_BIAS as u64
-);
+/// Exact lane-anchor census: `E_GRID_L = max(M_L - W + GRID_EXPONENT_BIAS, E_CELL)` with
+/// `M_L = anchor - PRODUCT_EXPONENT_BIAS` and `W` the device's census window, as the plaintext policy.
+pub(crate) const LANE_ANCHOR_GRID_OFFSET: u64 =
+    (GRID_EXPONENT_BIAS - crate::v4::api::public_params::Device::Tensix.fp8_window_bits() as i64 - PRODUCT_EXPONENT_BIAS) as u64;
 /// Largest finite FP32 exponent field; MT11 range-guards step outputs against it.
 pub(crate) const MAX_OUT_EXPONENT: u64 = 254;
 const SIG24_MIN: u64 = 1 << 23;

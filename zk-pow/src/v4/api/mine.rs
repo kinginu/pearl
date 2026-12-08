@@ -23,7 +23,7 @@ pub fn mine(header: &IncompleteBlockHeader, parent: &BlockHeader, device: Device
 }
 
 /// [`mine`] with the caller's generator, so tests can pin the mined proof.
-pub fn mine_with_rng(
+pub(crate) fn mine_with_rng(
     header: &IncompleteBlockHeader,
     parent: &BlockHeader,
     device: Device,

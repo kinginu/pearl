@@ -13,6 +13,7 @@ from miner_base.block_submission import (
     MoEBlockInfo,
     OpenedBlockInfo,
     PrebuiltCommitment,
+    _native_device,
     create_proof,
     submit_opened_block,
 )
@@ -805,3 +806,9 @@ def test_failed_canonical_proof_is_rejected(mock_verify):
 
     mock_verify.assert_called_once()
     client.submit_plain_proof.assert_not_called()
+
+
+def test_native_device_rejects_tensix():
+    assert _native_device(Device.BLACKWELL) == NativeDevice.B200
+    with pytest.raises(NotImplementedError, match="Tensix"):
+        _native_device(Device.TENSIX)

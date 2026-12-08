@@ -23,7 +23,6 @@ use crate::v4::api::dtype::fp8_e4m3_to_f32;
 use crate::v4::api::noise::sample_line;
 use crate::v4::api::prequant::BLOCK_SIZE;
 use crate::v4::api::primitives::Hash256;
-use crate::v4::api::public_params::Device;
 
 /// Entries per noise line.
 pub const RANK: usize = 32;
@@ -46,21 +45,6 @@ pub struct DeviceArithmetic {
     pub window_bits: u16,
     /// The strip rewrite's `g` for a row with `alpha * l2 >= 8`, and below it.
     pub strip_g: (f32, f32),
-}
-
-impl DeviceArithmetic {
-    /// The arithmetic of a device whose noise atom is one truncating window. Tensix
-    /// rounds per lane instead, so [`prepare_rows`] cannot reproduce it and it is rejected.
-    pub fn for_device(device: Device) -> Result<Self> {
-        ensure!(
-            matches!(device, Device::H100 | Device::B200),
-            "CPU B preparation does not support {device:?}"
-        );
-        Ok(Self {
-            window_bits: device.fp8_window_bits() as u16 + 1,
-            strip_g: device.downscale_g(),
-        })
-    }
 }
 
 /// One layer's B rows and one job's noise lines (BF16 as `u16`, E4M3 as `u8`,
@@ -1009,6 +993,7 @@ mod tests {
     use crate::v4::api::noise::{Noise, OperandNoise, sample_noise};
     use crate::v4::api::prequant::exact_norms;
     use crate::v4::api::primitives::Sides;
+    use crate::v4::api::public_params::Device;
     use crate::v4::api::quantization::Fp8E4M3Quant;
     use crate::v4::api::transcript::{LABEL_NOISE_LINE, subkey};
 

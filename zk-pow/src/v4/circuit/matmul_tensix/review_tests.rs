@@ -1,7 +1,7 @@
 //! Adversarial regression tests: repaired dishonest witnesses against the constraints, the committed
 //! tables, an operand-channel mirror and an independent transcription of the PIP (`spec`).
 //!
-//! Each `rN` test runs reduced by default; its `_full` form is `#[ignore]`d (run in release).
+//! Each search runs reduced by default; its `_full` form is `#[ignore]`d (run in release).
 
 use core::borrow::{Borrow, BorrowMut};
 use std::collections::BTreeMap;
@@ -920,7 +920,7 @@ fn witness_cell(ctx: &Ctx, cell: usize, ov_in: Option<&Ov>, events: Option<&mut 
     witness_cell_x(ctx, cell, &src, ovs, 0, events)
 }
 
-/// Review 3: physical position `j` of cell `phys` holds the schedule columns and operands of honest
+/// Physical position `j` of cell `phys` holds the schedule columns and operands of honest
 /// row `src[j] = (cell, row)`; overrides at several rows. `final_mode` 0: IS_CELL_FINAL travels with
 /// the row; 1: it stays positional. The accumulator, the census and the skip count follow the
 /// physical order and reset after every row flagged final (the forger's best repair).
@@ -1401,7 +1401,7 @@ fn col_names() -> Vec<String> {
 }
 
 /// Why a column of an accepted dishonest row may differ from the honest row without changing
-/// any exported value, or `None` if it may not. These are the review's free columns.
+/// any exported value, or `None` if it may not. These are the free columns.
 fn benign_difference(c: usize, dishonest: &Row, honest: &Row) -> Option<&'static str> {
     let m = &MATMUL_TENSIX_COL_MAP;
     let h: &View = honest.borrow();
@@ -1524,10 +1524,10 @@ fn print_tallies(tag: &str, stats: &BTreeMap<String, Tally>) {
 }
 
 // ==================================================================================================
-// r1: the committed tables and the native model against the independent transcription
+// The committed tables and the native model against the independent transcription
 // ==================================================================================================
 
-fn r1(steps: usize) {
+fn check_tables_and_model(steps: usize) {
     let align = committed(LutTable::TensixAlign);
     let mut rows = 0u64;
     for a in 0..=255u8 {
@@ -1576,7 +1576,7 @@ fn r1(steps: usize) {
         assert_eq!(shift.get(&[d]), Some(&[1u64 << d.min(29)][..]), "TensixShift {d}");
     }
     assert!(shift.get(&[256]).is_none() && shift.get(&[fu(-F::ONE)]).is_none());
-    println!("R1 committed TensixAlign rows equal to the transcription: {rows}; rejected-code rows unbindable");
+    println!("tables: committed TensixAlign rows equal to the transcription: {rows}; rejected-code rows unbindable");
 
     let mut rng = Rng(42);
     let mut checked = 0;
@@ -1603,7 +1603,7 @@ fn r1(steps: usize) {
         checked += 1;
     }
     assert!(checked * 10 >= steps * 9);
-    println!("R1 step_bits == transcription on {checked} random steps");
+    println!("tables: step_bits == transcription on {checked} random steps");
 
     if let Ok(path) = std::env::var("TENSIX_MODEL_VECTORS") {
         let text = std::fs::read_to_string(path).unwrap();
@@ -1640,26 +1640,26 @@ fn r1(steps: usize) {
             }
         }
         assert!(steps > 0 && cells > 0);
-        println!("R1 transcription reproduces the model vectors: {steps} steps, {cells} cells");
+        println!("tables: transcription reproduces the model vectors: {steps} steps, {cells} cells");
     }
 }
 
 #[test]
-fn r1_committed_tables_and_native_model_match_transcription() {
-    r1(50_000);
+fn committed_tables_and_native_model_match_the_specification() {
+    check_tables_and_model(50_000);
 }
 
 #[test]
 #[ignore = "heavy: 2,000,000 random steps"]
-fn r1_committed_tables_and_native_model_match_transcription_full() {
-    r1(2_000_000);
+fn committed_tables_and_native_model_match_the_specification_full() {
+    check_tables_and_model(2_000_000);
 }
 
 // ==================================================================================================
-// r2: honest traces: checker sanity, generator equivalence, spec results and census, coverage
+// Honest traces: checker sanity, generator equivalence, spec results and census, coverage
 // ==================================================================================================
 #[test]
-fn r2_honest_traces_and_generator_equivalence() {
+fn honest_traces_are_accepted_and_match_the_specification() {
     let mut total = Events::default();
     let names = col_names();
     for ctx in contexts() {
@@ -1696,7 +1696,7 @@ fn r2_honest_traces_and_generator_equivalence() {
         }
         ctx.row_events.iter().for_each(|e| total.add(e));
     }
-    println!("R2 events over {} honest traces: {total:?}", contexts().len());
+    println!("honest: events over {} honest traces: {total:?}", contexts().len());
     // The traces must keep exercising every rounding and cancellation path the attacks target.
     for (what, got, min) in [
         ("lane-term ties", total.lane_tie, 100),
@@ -1714,9 +1714,9 @@ fn r2_honest_traces_and_generator_equivalence() {
 }
 
 // ==================================================================================================
-// r3: single-column mutation sweep on honest rows
+// Single-column mutation sweep on honest rows
 // ==================================================================================================
-fn r3(stride: usize) {
+fn sweep_single_columns(stride: usize) {
     let names = col_names();
     let mut accepted: BTreeMap<(String, &'static str), u64> = BTreeMap::new();
     let (mut tried, mut rejected, mut rows_used) = (0u64, 0u64, 0u64);
@@ -1757,26 +1757,28 @@ fn r3(stride: usize) {
             }
         }
     }
-    println!("R3 single-column mutations tried {tried} on {rows_used} rows, rejected {rejected}; accepted (free columns):");
+    println!(
+        "mutations: single-column mutations tried {tried} on {rows_used} rows, rejected {rejected}; accepted (free columns):"
+    );
     for ((name, why), count) in &accepted {
-        println!("R3   {name:<32} {why:<40} {count}");
+        println!("mutations:   {name:<32} {why:<40} {count}");
     }
     assert!(rejected > tried * 9 / 10);
 }
 
 #[test]
-fn r3_single_column_sweep() {
-    r3(151);
+fn single_column_mutations_are_rejected() {
+    sweep_single_columns(151);
 }
 
 #[test]
 #[ignore = "heavy: about 1.6 million mutations"]
-fn r3_single_column_sweep_full() {
-    r3(7);
+fn single_column_mutations_are_rejected_full() {
+    sweep_single_columns(7);
 }
 
 // ==================================================================================================
-// r4: cheat + repair search
+// Cheat + repair search
 // ==================================================================================================
 const KIND_NAMES: [&str; 50] = [
     "anchor +-d",
@@ -1949,7 +1951,7 @@ fn kind_targets(kind: usize) -> Option<fn(&Events) -> bool> {
 
 /// `per_kind` single-cheat trials of every kind (half on rows where the kind is effective, when
 /// such rows are known) and `multi` trials with two or three cheats.
-fn r4_targeted(per_kind: usize, multi: usize) {
+fn targeted_cheats(per_kind: usize, multi: usize) {
     let ctxs = contexts();
     let mut rng = Rng(20261208);
     let mut stats: BTreeMap<String, Tally> = BTreeMap::new();
@@ -1998,7 +2000,7 @@ fn r4_targeted(per_kind: usize, multi: usize) {
         let _ = attempt(&ctxs[ci], cell, &ov, &mut multi_tally, "multi-cheat");
     }
     stats.insert("multi-cheat (2 or 3 kinds)".into(), multi_tally);
-    print_tallies("R4", &stats);
+    print_tallies("cheats", &stats);
     for (kind, t) in by_kind.iter().enumerate() {
         assert!(
             t.tried as usize == per_kind && t.tried - t.noop >= 10,
@@ -2009,14 +2011,14 @@ fn r4_targeted(per_kind: usize, multi: usize) {
 }
 
 #[test]
-fn r4_cheat_and_repair_every_kind() {
-    r4_targeted(1_000, 10_000);
+fn repaired_cheats_of_every_kind_are_rejected() {
+    targeted_cheats(1_000, 10_000);
 }
 
-/// The review's random search: 1 to 3 cheats per trial, uniformly random sites.
+/// Random search: 1 to 3 cheats per trial, uniformly random sites.
 #[test]
 #[ignore = "heavy: 3,000,000 random trials"]
-fn r4_random_cheat_and_repair_search_full() {
+fn random_repaired_cheats_are_rejected_full() {
     let ctxs = contexts();
     let trials = 3_000_000;
     let mut rng = Rng(20261208);
@@ -2049,14 +2051,14 @@ fn r4_random_cheat_and_repair_search_full() {
         .map(|k| (format!("{k:02} {}", KIND_NAMES[k]), by_kind[k]))
         .collect();
     stats.insert("multi-cheat (2 or 3 kinds)".into(), multi_tally);
-    print_tallies("R4", &stats);
-    println!("R4 trials {trials}");
+    print_tallies("cheats", &stats);
+    println!("cheats: trials {trials}");
 }
 
 // ==================================================================================================
-// r5: exhaustive enumeration of the discrete prover decisions of a row
+// Exhaustive enumeration of the discrete prover decisions of a row
 // ==================================================================================================
-fn r5(units: &[(usize, usize, usize)]) {
+fn enumerate_row_decisions(units: &[(usize, usize, usize)]) {
     let ctxs = contexts();
     let (mut anchors, mut xs, mut decisions) = (Tally::default(), Tally::default(), Tally::default());
     let (mut lanes, mut steps, mut zero_accepts) = (0u64, 0u64, 0u64);
@@ -2147,14 +2149,14 @@ fn r5(units: &[(usize, usize, usize)]) {
         }
     }
     println!(
-        "R5 rows {}: lanes {lanes}, steps {steps}; anchor/live {anchors:?}; X {xs:?}; decision tuples {decisions:?} \
+        "decisions: rows {}: lanes {lanes}, steps {steps}; anchor/live {anchors:?}; X {xs:?}; decision tuples {decisions:?} \
          (accepted on zero steps, where the tuple is a don't-care: {zero_accepts})",
         units.len()
     );
 }
 
 #[test]
-fn r5_exhaustive_decision_enumeration() {
+fn row_decisions_admit_only_the_honest_choice() {
     // Rows of cells of one or two rows (cheap to re-witness): every other special row, and others.
     let units: Vec<_> = selected_rows(41)
         .into_iter()
@@ -2165,12 +2167,12 @@ fn r5_exhaustive_decision_enumeration() {
         .iter()
         .filter(|&&(ci, cell, row)| contexts()[ci].row_events[cell * contexts()[ci].rpc() + row].special());
     assert!(units.len() >= 120 && specials.count() >= 60, "{}", units.len());
-    r5(&units);
+    enumerate_row_decisions(&units);
 }
 
 #[test]
 #[ignore = "heavy: about 3.6 million candidates"]
-fn r5_exhaustive_decision_enumeration_full() {
+fn row_decisions_admit_only_the_honest_choice_full() {
     let mut units = Vec::new();
     for (ci, ctx) in contexts().iter().enumerate() {
         let mut rng = Rng(900 + ci as u64);
@@ -2182,16 +2184,16 @@ fn r5_exhaustive_decision_enumeration_full() {
             ));
         }
     }
-    r5(&units);
+    enumerate_row_decisions(&units);
 }
 
 // ==================================================================================================
-// r6: term value uniqueness over the field
+// Term value uniqueness over the field
 // ==================================================================================================
 
 /// For `2x + P = 2P*Y + r'` with `r' in [0, 2P)` and `Y + 2^28 = lo + 2^13*m`, `lo, m < 2^16`:
 /// only the Euclidean floor is admissible. Exhaustive in `r'` up to `P = 2^exhaustive_max`.
-fn r6(exhaustive_max: u32, xs_small: usize, xs_large: usize, probes: usize) {
+fn probe_term_remainders(exhaustive_max: u32, xs_small: usize, xs_large: usize, probes: usize) {
     let mut rng = Rng(7);
     let mut checked = 0u64;
     for n in 0..=29u32 {
@@ -2230,24 +2232,24 @@ fn r6(exhaustive_max: u32, xs_small: usize, xs_large: usize, probes: usize) {
             assert_eq!(admissible, vec![honest], "term value not unique: x={x} P=2^{n}");
         }
     }
-    println!("R6 remainder candidates probed: {checked}; the admissible Y was always the Euclidean floor");
+    println!("terms: remainder candidates probed: {checked}; the admissible Y was always the Euclidean floor");
 }
 
 #[test]
-fn r6_term_value_uniqueness_over_the_field() {
-    r6(12, 8, 6, 5_000);
+fn term_values_are_unique_over_the_field() {
+    probe_term_remainders(12, 8, 6, 5_000);
 }
 
 #[test]
 #[ignore = "heavy: about 21 million remainders"]
-fn r6_term_value_uniqueness_over_the_field_full() {
-    r6(12, 40, 6, 200_000);
+fn term_values_are_unique_over_the_field_full() {
+    probe_term_remainders(12, 40, 6, 200_000);
 }
 
 // ==================================================================================================
-// r7: every tie and every rounding decision of a row
+// Every tie and every rounding decision of a row
 // ==================================================================================================
-fn r7(sites: &[(usize, usize, usize)]) -> BTreeMap<String, Tally> {
+fn rounding_alternatives(sites: &[(usize, usize, usize)]) -> BTreeMap<String, Tally> {
     let ctxs = contexts();
     let mut stats: BTreeMap<String, Tally> = BTreeMap::new();
     for &(ci, cell, row) in sites {
@@ -2348,7 +2350,7 @@ fn r7(sites: &[(usize, usize, usize)]) -> BTreeMap<String, Tally> {
             run("live flag flipped", &ov);
         }
     }
-    print_tallies("R7", &stats);
+    print_tallies("rounding", &stats);
     for (name, t) in &stats {
         assert_eq!(t.accepted, 0, "{name}: {t:?}");
     }
@@ -2356,10 +2358,10 @@ fn r7(sites: &[(usize, usize, usize)]) -> BTreeMap<String, Tally> {
 }
 
 #[test]
-fn r7_rounding_alternatives_on_special_rows() {
+fn rounding_alternatives_are_rejected_on_special_rows() {
     let sites = selected_rows(53);
     assert!(sites.len() >= 300, "{}", sites.len());
-    let stats = r7(&sites);
+    let stats = rounding_alternatives(&sites);
     let effective = |name: &str| stats[name].tried - stats[name].noop;
     // Every tie kind must be taken the other way on real ties, not only on no-op rows.
     for (name, min) in [
@@ -2375,15 +2377,15 @@ fn r7_rounding_alternatives_on_special_rows() {
 
 #[test]
 #[ignore = "heavy: every live row, about 440,000 trials"]
-fn r7_rounding_alternatives_on_every_row_full() {
+fn rounding_alternatives_are_rejected_on_every_row_full() {
     let sites = selected_rows(1);
-    r7(&sites);
+    rounding_alternatives(&sites);
 }
 
 // ==================================================================================================
-// r8: census cannot be understated
+// The census cannot be understated
 // ==================================================================================================
-fn r8(cell_stride: usize) -> u64 {
+fn lower_census(cell_stride: usize) -> u64 {
     let ctxs = contexts();
     let mut stats: BTreeMap<String, Tally> = BTreeMap::new();
     let mut rows_covered = 0u64;
@@ -2430,7 +2432,7 @@ fn r8(cell_stride: usize) -> u64 {
             }
         }
     }
-    print_tallies("R8", &stats);
+    print_tallies("census", &stats);
     for (name, t) in &stats {
         assert_eq!(t.accepted, 0, "{name}: {t:?}");
         assert!(t.tried > t.noop, "{name}: only no-ops");
@@ -2439,15 +2441,15 @@ fn r8(cell_stride: usize) -> u64 {
 }
 
 #[test]
-fn r8_census_cannot_be_understated() {
-    let rows = r8(7);
+fn census_cannot_be_understated() {
+    let rows = lower_census(7);
     assert!(rows >= 300, "{rows}");
 }
 
 #[test]
 #[ignore = "heavy: every cell, about 92,000 trials"]
-fn r8_census_cannot_be_understated_full() {
-    r8(1);
+fn census_cannot_be_understated_full() {
+    lower_census(1);
 }
 
 /// The coefficient of column `c` in the linear expression `column`.
@@ -2470,10 +2472,10 @@ fn find_lookup(lookups: &[LutLookup<F>], table: LutTable, pred: impl Fn(&LutLook
 }
 
 // ==================================================================================================
-// r9: operands the PIP rejects (0x7F / 0xFF) cannot be bound
+// Operands the PIP rejects (0x7F / 0xFF) cannot be bound
 // ==================================================================================================
 #[test]
-fn r9_rejected_codes_fail_a_lookup() {
+fn rejected_codes_fail_a_lookup() {
     let (h, w, k) = (1usize, 1usize, 32usize);
     let program = S::new(h, w, k);
     let mut a = vec![0u8; k];
@@ -2497,7 +2499,7 @@ fn r9_rejected_codes_fail_a_lookup() {
     // The filler's row: both products' TensixAlign lookups are unserved.
     let failures = ctx.lookup_failures(&ctx.rows[0], false);
     let failed_tables: Vec<LutTable> = failures.iter().map(|&n| ctx.lookups[n].table).collect();
-    println!("R9 filler row: unserved lookups {failures:?} on {failed_tables:?}");
+    println!("rejected-codes: filler row: unserved lookups {failures:?} on {failed_tables:?}");
     assert!(
         failed_tables.iter().filter(|&&t| t == LutTable::TensixAlign).count() >= 2,
         "{failed_tables:?}"
@@ -2540,13 +2542,13 @@ fn r9_rejected_codes_fail_a_lookup() {
             }
         }
     }
-    println!("R9 {bindings} bindings of the rejected rows, each failing the anchor range check");
+    println!("rejected-codes: {bindings} bindings of the rejected rows, each failing the anchor range check");
 }
 
 // ==================================================================================================
-// Review 3: forgeries spanning several rows or cells, the schedule, phantom rows, registration
+// Forgeries spanning several rows or cells, the schedule, phantom rows, registration
 // ==================================================================================================
-mod review3 {
+mod cross_row {
     use std::collections::BTreeSet;
 
     use super::*;
@@ -2680,10 +2682,10 @@ mod review3 {
     }
 
     // ------------------------------------------------------------------------------------------
-    // s1: the honest schedule; the last row; what the wrap binds
+    // The honest schedule; the last row; what the wrap binds
     // ------------------------------------------------------------------------------------------
     #[test]
-    fn s1_schedule_facts_on_honest_traces() {
+    fn schedule_facts_hold_on_honest_traces() {
         let mut padded = 0;
         for ctx in contexts() {
             let n = ctx.rows.len();
@@ -2718,14 +2720,14 @@ mod review3 {
             }
         }
         assert!(padded >= 3, "padded traces present");
-        println!("S1 contexts {} (padded {padded})", contexts().len());
+        println!("schedule: contexts {} (padded {padded})", contexts().len());
     }
 
     // ------------------------------------------------------------------------------------------
-    // s2: schedule-carrying permutations (both channel multisets unchanged)
+    // Schedule-carrying permutations (both channel multisets unchanged)
     // ------------------------------------------------------------------------------------------
     #[test]
-    fn s2_row_permutations_inside_and_across_cells() {
+    fn row_permutations_inside_and_across_cells_are_rejected() {
         let mut rng = Rng(0x5EED_0003);
         let mut stats: BTreeMap<String, BTreeMap<Verdict, u64>> = BTreeMap::new();
         let mut wrong_words = 0u64;
@@ -2829,17 +2831,17 @@ mod review3 {
         }
         for (k, v) in &stats {
             for (verdict, n) in v {
-                println!("S2 {k:<58} {n:>6} {verdict:?}");
+                println!("permutations: {k:<58} {n:>6} {verdict:?}");
             }
         }
-        println!("S2 effective trials {trials}, of which exported tuples differ from honest: {wrong_words}");
+        println!("permutations: effective trials {trials}, of which exported tuples differ from honest: {wrong_words}");
     }
 
     // ------------------------------------------------------------------------------------------
-    // s3: cell length (fewer or more rows), flags, phantom rows
+    // Cell length (fewer or more rows), flags, phantom rows
     // ------------------------------------------------------------------------------------------
     #[test]
-    fn s3_cell_boundaries_and_phantom_rows() {
+    fn cell_boundary_and_phantom_row_forgeries_are_rejected() {
         let mut stats: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
         let mut harmless: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut rng = Rng(0x5EED_0033);
@@ -3048,10 +3050,10 @@ mod review3 {
             run("last trace row not cell-final", BTreeMap::from([(n - 1, last)]), false);
         }
         for (k, (tried, accepted)) in &stats {
-            println!("S3 {k:<72} tried {tried:>5} accepted {accepted:>5}");
+            println!("boundaries: {k:<72} tried {tried:>5} accepted {accepted:>5}");
         }
         for (k, n) in &harmless {
-            println!("S3 accepted with both channel multisets unchanged: {k} ({n})");
+            println!("boundaries: accepted with both channel multisets unchanged: {k} ({n})");
         }
     }
 
@@ -3163,7 +3165,7 @@ mod review3 {
     }
 
     // ------------------------------------------------------------------------------------------
-    // m1: two-row and three-row repaired cheats (k >= 128)
+    // Two-row and three-row repaired cheats (k >= 128)
     // ------------------------------------------------------------------------------------------
     fn attempt_multi(ctx: &Ctx, cell: usize, ovs: &[Ov], tally: &mut Tally, what: &str) -> bool {
         let src: Vec<(usize, usize)> = (0..ctx.rpc()).map(|j| (cell, j)).collect();
@@ -3205,7 +3207,7 @@ mod review3 {
         rows
     }
 
-    fn m1(random_per_count: usize, targeted: usize) {
+    fn multi_row_cheats(random_per_count: usize, targeted: usize) {
         let ctxs = big_contexts();
         assert!(ctxs.iter().all(|c| c.rpc() >= 4));
         let mut rng = Rng(0x7E_2026_1208);
@@ -3366,10 +3368,10 @@ mod review3 {
             }
             stats.insert((*name).to_owned(), tally);
         }
-        print_tallies("M1", &stats);
+        print_tallies("multi-row", &stats);
         for (k, n) in &effective_rows {
             println!(
-                "M1 random trials with {} cheated rows, {} of them differing from honest: {n}",
+                "multi-row: random trials with {} cheated rows, {} of them differing from honest: {n}",
                 k / 10,
                 k % 10
             );
@@ -3377,18 +3379,18 @@ mod review3 {
     }
 
     #[test]
-    fn m1_multi_row_cheats_quick() {
-        m1(4_000, 300);
+    fn multi_row_cheats_are_rejected() {
+        multi_row_cheats(4_000, 300);
     }
 
     #[test]
     #[ignore = "heavy: 2 x 150,000 random and 18 x 6,000 targeted multi-row trials"]
-    fn m1_multi_row_cheats_full() {
-        m1(150_000, 6_000);
+    fn multi_row_cheats_are_rejected_full() {
+        multi_row_cheats(150_000, 6_000);
     }
 
     // ------------------------------------------------------------------------------------------
-    // t2: forgeries in which every row is valid on its own and only one transition is broken
+    // Forgeries in which every row is valid on its own and only one transition is broken
     // ------------------------------------------------------------------------------------------
     /// Frames `(i, i+1)` touching the replaced rows that fail, and whether any row check fails.
     fn failing_frames(ctx: &Ctx, new_rows: &BTreeMap<usize, Row>) -> (Vec<usize>, bool) {
@@ -3419,7 +3421,7 @@ mod review3 {
     }
 
     #[test]
-    fn t2_transition_only_forgeries() {
+    fn transition_only_forgeries_are_rejected() {
         let ctxs = big_contexts();
         let mut rng = Rng(0x7272_0002);
         // name -> (tried, effective, rejected by exactly the one boundary frame, export changed)
@@ -3515,17 +3517,17 @@ mod review3 {
         }
         for (k, v) in &stats {
             println!(
-                "T2 {k:<78} tried {:>6} effective {:>6} rejected by the one frame (j-1, j) only {:>6} export would change {:>6}",
+                "transitions: {k:<78} tried {:>6} effective {:>6} rejected by the one frame (j-1, j) only {:>6} export would change {:>6}",
                 v[0], v[1], v[2], v[3]
             );
         }
     }
 
     // ------------------------------------------------------------------------------------------
-    // q4: what the integrated CTL assembly registers
+    // What the integrated CTL assembly registers
     // ------------------------------------------------------------------------------------------
     #[test]
-    fn q4_no_lookup_is_dropped_by_the_ctl_assembly() {
+    fn no_lookup_is_dropped_by_the_ctl_assembly() {
         for device in [Device::H100, Device::B200, Device::Tensix] {
             let scale = ScaleProgram::new_for_device(4, 4, 2048, 32, device);
             let tables = lut_tables(device);
@@ -3543,7 +3545,7 @@ mod review3 {
             }
             let matmul = &inventories[Table::Matmul as usize].1;
             println!(
-                "Q4 {device:?}: {} LUT tables, {total} lookup instances registered, Matmul {}",
+                "registration: {device:?}: {} LUT tables, {total} lookup instances registered, Matmul {}",
                 tables.len(),
                 matmul.len()
             );
@@ -3560,15 +3562,15 @@ mod review3 {
                 assert_eq!(used, want);
             }
             let ctls = all_cross_table_lookups::<F>(device, &scale);
-            println!("Q4 {device:?}: {} cross-table lookups", ctls.len());
+            println!("registration: {device:?}: {} cross-table lookups", ctls.len());
         }
     }
 
     // ------------------------------------------------------------------------------------------
-    // n1: the verifier's native replay against the AIR's model and the transcription (rank 32 too)
+    // The verifier's native replay against the AIR's model and the transcription (rank 32 too)
     // ------------------------------------------------------------------------------------------
     #[test]
-    fn n1_native_replay_equals_air_model() {
+    fn native_replay_equals_the_air_model() {
         use crate::v4::api::utils::Tensix;
         let mut rng = Rng(0xA11CE);
         let mut checked = 0u64;
@@ -3603,6 +3605,6 @@ mod review3 {
         bad[7] = 0x7F;
         assert!(Tensix::cell(&bad, &[0x38u8; 32]).is_err());
         assert!(Device::Tensix.matmul_fp8_parallel(&bad, &[0x38u8; 32], 1, 1, 32).is_err());
-        println!("N1 cells compared {checked}, rank-32 outputs {}", m * n);
+        println!("replay: cells compared {checked}, rank-32 outputs {}", m * n);
     }
 }

@@ -51,13 +51,19 @@ _jackpot_log_cap_warned = False
 _NATIVE_DEVICE = {
     Device.HOPPER: pearl_mining.Device.H100,
     Device.BLACKWELL: pearl_mining.Device.B200,
-}  # Device.TENSIX has no native binding yet; lookups raise KeyError
+}
 _NATIVE_HASH_ID = {
     HashId.BLAKE3_CHUNK_128: pearl_mining.HashId.Blake3Chunk128,
     HashId.BLAKE3_CHUNK_256: pearl_mining.HashId.Blake3Chunk256,
     HashId.BLAKE3_CHUNK_512: pearl_mining.HashId.Blake3Chunk512,
     HashId.BLAKE3_CHUNK_1024: pearl_mining.HashId.Blake3Chunk1024,
 }
+
+
+def _native_device(device: Device) -> pearl_mining.Device:
+    if device is Device.TENSIX:
+        raise NotImplementedError("Tensix proofs are not submitted: no verifier setup accepts them")
+    return _NATIVE_DEVICE[device]
 
 
 @dataclass(frozen=True)
@@ -365,7 +371,7 @@ def create_proof(
             common.k,
             common.r,
             pearl_mining.Quant.Fp8E4M3Prequant,
-            _NATIVE_DEVICE[common.device],
+            _native_device(common.device),
         ),
         a=_native_operand(config.a_params(m)),
         b=_native_operand(config.b_params(n)),

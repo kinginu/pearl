@@ -19,6 +19,7 @@ use super::columns::*;
 use super::ctl::matmul_tensix_lut_lookups;
 use super::stark::*;
 use crate::v4::circuit::luts::LutTable;
+use crate::v4::circuit::luts::tensix::TENSIX_ALIGN_SLOTS;
 use crate::v4::circuit::unpredictability::{magnitude_exponent, skip};
 use crate::v4::circuit::utils::evaluator::Evaluator;
 

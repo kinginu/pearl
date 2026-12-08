@@ -775,7 +775,8 @@ impl Tensix {
     }
 
     /// One lane of eight products; see [`TensixLane`]. Rejects NaN codes.
-    pub fn lane(a: &[u8], b: &[u8]) -> Result<TensixLane> {
+    #[cfg(test)]
+    pub(crate) fn lane(a: &[u8], b: &[u8]) -> Result<TensixLane> {
         ensure!(
             a.len() == TENSIX_LANE_PRODUCTS && b.len() == TENSIX_LANE_PRODUCTS,
             "a Tensix lane holds {TENSIX_LANE_PRODUCTS} products"
@@ -787,7 +788,7 @@ impl Tensix {
 
     /// Adds two lanes to the FP32 `Dst` datum with one rounding to FP32 (nearest, ties
     /// away from zero); returns the new bit pattern. Every zero result is `+0`.
-    pub fn lane_pair_result(lane0: TensixLane, lane1: TensixLane, dst_bits: u32) -> u32 {
+    pub(crate) fn lane_pair_result(lane0: TensixLane, lane1: TensixLane, dst_bits: u32) -> u32 {
         let d_exp = i64::from((dst_bits >> 23) & 0xFF);
         let dst_zero = d_exp == 0;
         let dst_negative = !dst_zero && dst_bits >> 31 != 0;
@@ -836,7 +837,8 @@ impl Tensix {
 
     /// One `MVMUL` output datum: the FP32 accumulator `acc_bits` plus the 16 products of
     /// `a` and `b` (products 0-7 in lane 0, 8-15 in lane 1). Rejects NaN codes.
-    pub fn step(acc_bits: u32, a: &[u8], b: &[u8]) -> Result<u32> {
+    #[cfg(test)]
+    pub(crate) fn step(acc_bits: u32, a: &[u8], b: &[u8]) -> Result<u32> {
         ensure!(
             a.len() == TENSIX_STEP_PRODUCTS && b.len() == TENSIX_STEP_PRODUCTS,
             "a Tensix step consumes {TENSIX_STEP_PRODUCTS} products"
@@ -848,7 +850,8 @@ impl Tensix {
 
     /// FP32 bits of one output cell: the accumulator starts at `+0` and takes one step
     /// per 16 products in ascending order. `k` must be a positive multiple of 32.
-    pub fn cell(a: &[u8], b: &[u8]) -> Result<u32> {
+    #[cfg(test)]
+    pub(crate) fn cell(a: &[u8], b: &[u8]) -> Result<u32> {
         ensure!(a.len() == b.len(), "Tensix cell operands must have equal length");
         Ok(Tensix {}.matmul_fp8(a, b, None, 1, 1, a.len())?[0].to_bits())
     }
