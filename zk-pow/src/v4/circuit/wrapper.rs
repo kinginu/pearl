@@ -172,6 +172,11 @@ pub fn split_batch_public_inputs(system: &Fp8System<F, D>, flat: &[F]) -> Result
 /// The two compiled wrapper circuits, plus the witness targets the
 /// prover fills. Build once ([`Fp8WrapperCircuits::build`]), reuse across every
 /// envelope-legal job for the same device and LUT commitment.
+/// Row budget of the stage-1 (in-circuit batch verifier) wrapper, as a power of two.
+pub(crate) const STAGE1_MAX_DEGREE_BITS: usize = 17;
+/// Row budget of the stage-2 (ZK) wrapper, as a power of two.
+pub(crate) const STAGE2_MAX_DEGREE_BITS: usize = 13;
+
 pub(crate) struct Fp8WrapperCircuits {
     /// Stage 1: the universal in-circuit batch verifier (Poseidon recursion, no ZK).
     stage1: CircuitData<F, InnerC, D>,
@@ -182,6 +187,8 @@ pub(crate) struct Fp8WrapperCircuits {
     /// Stage 2: the ZK wrap publishing stage 1's public inputs.
     stage2: CircuitData<F, OuterC, D>,
     stage1_proof_target: ProofWithPublicInputsTarget<D>,
+    #[cfg(test)]
+    stage1_gates: usize,
 }
 
 /// A virtual extension target registered (component-wise) as the next public inputs.
@@ -302,7 +309,10 @@ impl Fp8WrapperCircuits {
             stage1.common.degree_bits(),
         );
 
-        debug_assert!(stage1.common.degree_bits() <= 17, "V4 inner wrapper exceeds 2^17 rows");
+        ensure!(
+            stage1.common.degree_bits() <= STAGE1_MAX_DEGREE_BITS,
+            "V4 stage-1 wrapper has {stage1_gates} gates, above 2^{STAGE1_MAX_DEGREE_BITS} rows"
+        );
 
         // ---- Stage 2: the ZK wrap. ----
         let config_2 = v4_recursion_config(2);
@@ -328,7 +338,10 @@ impl Fp8WrapperCircuits {
             "stage-2 wrapper circuit: {stage2_gates} gates -> 2^{} rows",
             stage2.common.degree_bits()
         );
-        debug_assert!(stage2.common.degree_bits() <= 13, "V4 outer wrapper exceeds 2^13 rows");
+        ensure!(
+            stage2.common.degree_bits() <= STAGE2_MAX_DEGREE_BITS,
+            "V4 stage-2 wrapper has {stage2_gates} gates, above 2^{STAGE2_MAX_DEGREE_BITS} rows"
+        );
 
         Ok(Self {
             stage1,
@@ -337,6 +350,8 @@ impl Fp8WrapperCircuits {
             envelope,
             stage2,
             stage1_proof_target,
+            #[cfg(test)]
+            stage1_gates,
         })
     }
 
@@ -746,8 +761,11 @@ mod tests {
         }
     }
 
-    /// Both wrapper stages of the Tensix envelope fit their row budgets (the build itself
-    /// only debug-asserts them). `RUST_LOG=info` prints the gate counts.
+    /// Stage-1 gates of the Tensix wrapper; a change here is a change of the Tensix circuit.
+    const TENSIX_STAGE1_GATES: usize = 130_091;
+
+    /// Both wrapper stages of the Tensix envelope fit their row budgets, and the stage-1 gate
+    /// count is the pinned one. `RUST_LOG=info` prints the gate counts.
     #[test]
     #[ignore = "compiles the full recursive wrapper; run in release"]
     fn tensix_wrapper_fits_the_recursion_budget() {
@@ -760,7 +778,9 @@ mod tests {
         let mut timing = TimingTree::default();
         let preprocessed = job.system.preprocessed_data::<InnerC>(&mut timing);
         let circuits = Fp8WrapperCircuits::build(&job.system, &preprocessed.cap(), &mut timing).unwrap();
-        assert!(circuits.stage1.common.degree_bits() <= 17, "stage 1 exceeds 2^17 rows");
-        assert!(circuits.stage2.common.degree_bits() <= 13, "stage 2 exceeds 2^13 rows");
+        assert_eq!(circuits.stage1_gates, TENSIX_STAGE1_GATES);
+        const { assert!(TENSIX_STAGE1_GATES <= 1 << STAGE1_MAX_DEGREE_BITS) };
+        assert!(circuits.stage1.common.degree_bits() <= STAGE1_MAX_DEGREE_BITS);
+        assert!(circuits.stage2.common.degree_bits() <= STAGE2_MAX_DEGREE_BITS);
     }
 }
