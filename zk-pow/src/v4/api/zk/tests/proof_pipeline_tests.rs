@@ -169,13 +169,15 @@ fn tensix_proof_rejects_under_another_device() {
         cache
             .verify_block(header, chain, public_data, proof_data)
             .unwrap_or_else(|e| panic!("{device:?} proof must verify under its own setup: {e:#}"));
-        let other = if *device == Device::Tensix { Device::H100 } else { Device::Tensix };
+        let other = if *device == Device::Tensix {
+            Device::H100
+        } else {
+            Device::Tensix
+        };
         let mut relabeled = statement.clone();
         relabeled.set_device_for_test(other);
         assert!(
-            cache
-                .verify_block(header, chain, &relabeled.to_bytes(), proof_data)
-                .is_err(),
+            cache.verify_block(header, chain, &relabeled.to_bytes(), proof_data).is_err(),
             "a {device:?} proof verified through the {other:?} setup"
         );
     }
@@ -310,7 +312,8 @@ fn bench_v4_prove() {
     let device = match std::env::var("V4_BENCH_DEVICE").as_deref().unwrap_or("b200") {
         "b200" => Device::B200,
         "h100" => Device::H100,
-        other => panic!("V4_BENCH_DEVICE must be b200 or h100, got {other}"),
+        "tensix" => Device::Tensix,
+        other => panic!("V4_BENCH_DEVICE must be b200, h100 or tensix, got {other}"),
     };
     let repetitions = std::env::var("V4_BENCH_REPETITIONS")
         .map(|value| value.parse::<usize>().expect("positive repetition count"))

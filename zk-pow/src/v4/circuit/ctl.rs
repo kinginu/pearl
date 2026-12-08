@@ -44,19 +44,19 @@ pub use super::luts::LutTable;
 use super::luts::columns::num_slots;
 pub use super::luts::ctl::LutLookup;
 use super::luts::ctl::ctl_looked_lut_slot;
+use super::luts::tensix::tensix_lut_tables;
 use super::matmul_b200_stark::columns::NUM_MATMUL_B200_KNOWN_COLUMNS;
 use super::matmul_b200_stark::ctl::{
     ctl_cell_results_looked_matmul_b200, ctl_operand_codes_looking_matmul_b200, matmul_b200_lut_lookups,
 };
 use super::matmul_h100::columns::NUM_MATMUL_H100_KNOWN_COLUMNS;
 use super::matmul_h100::ctl::{ctl_cell_results_looked_matmul, ctl_operand_codes_looking_matmul, matmul_lut_lookups};
-use super::scale_stark::columns::NUM_SCALE_KNOWN_COLUMNS;
-use super::scale_stark::ctl::{ctl_looked_scale_group_tuple, scale_lut_lookups};
-use super::luts::tensix::tensix_lut_tables;
 use super::matmul_tensix::NUM_MATMUL_TENSIX_KNOWN_COLUMNS;
 use super::matmul_tensix::ctl::{
     ctl_cell_results_looked_matmul_tensix, ctl_operand_codes_looking_matmul_tensix, matmul_tensix_lut_lookups,
 };
+use super::scale_stark::columns::NUM_SCALE_KNOWN_COLUMNS;
+use super::scale_stark::ctl::{ctl_looked_scale_group_tuple, scale_lut_lookups};
 use super::scale_stark::stark::ScaleProgram;
 use super::xor_fold_stark::columns::NUM_XOR_FOLD_KNOWN_COLUMNS;
 use super::xor_fold_stark::ctl::{ctl_cell_results_looking_xor_fold, ctl_lottery_words_looked_xor_fold, xor_fold_lut_lookups};
@@ -206,7 +206,10 @@ pub fn all_cross_table_lookups<F: Field>(device: Device, scale: &ScaleProgram) -
     let (operand_codes, cell_results) = match device {
         Device::H100 => (ctl_operand_codes_looking_matmul(), ctl_cell_results_looked_matmul()),
         Device::B200 => (ctl_operand_codes_looking_matmul_b200(), ctl_cell_results_looked_matmul_b200()),
-        Device::Tensix => (ctl_operand_codes_looking_matmul_tensix(), ctl_cell_results_looked_matmul_tensix()),
+        Device::Tensix => (
+            ctl_operand_codes_looking_matmul_tensix(),
+            ctl_cell_results_looked_matmul_tensix(),
+        ),
     };
     let mut ctls = vec![
         CrossTableLookup::new(ctl_int8_bytes_looking_blake3(), ctl_int8_bytes_looked_input_quant()),

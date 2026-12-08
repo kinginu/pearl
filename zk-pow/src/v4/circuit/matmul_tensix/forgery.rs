@@ -33,7 +33,10 @@ pub(crate) fn forge_round_up<F: RichField>(cols: &mut [&mut [F]], row: usize) ->
     for (col, value) in [
         (step.round_up, F::from_canonical_u64(round_up)),
         (step.round_slack, slack),
-        (step.carry_slack_inverse, F::from_canonical_u64((1 << 24) - significand).inverse()),
+        (
+            step.carry_slack_inverse,
+            F::from_canonical_u64((1 << 24) - significand).inverse(),
+        ),
         (step.out_significand, F::from_canonical_u64(significand)),
         (m.cell_result_f32_lo, F::from_canonical_u64(word & 0xFFFF)),
         (m.cell_result_f32_hi, F::from_canonical_u64(word >> 16)),

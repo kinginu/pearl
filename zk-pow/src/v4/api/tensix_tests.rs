@@ -732,7 +732,13 @@ fn assert_air_matches_plaintext(name: &str, a: &OperandStrip, b: &OperandStrip, 
     let cell_skips: Vec<u64> = (0..h * w)
         .map(|cell| {
             (0..k)
-                .filter(|&u| skip(la[cell / w * k + u], lb[cell % w * k + u], grids[cell][u / TENSIX_LANE_PRODUCTS]))
+                .filter(|&u| {
+                    skip(
+                        la[cell / w * k + u],
+                        lb[cell % w * k + u],
+                        grids[cell][u / TENSIX_LANE_PRODUCTS],
+                    )
+                })
                 .count() as u64
         })
         .collect();
@@ -745,7 +751,11 @@ fn assert_air_matches_plaintext(name: &str, a: &OperandStrip, b: &OperandStrip, 
     for (row, lanes) in witness.fill.census.lane_grids.iter().enumerate() {
         let (cell, step) = (row / rows_per_cell, row % rows_per_cell);
         let want = &grids[cell][4 * step..4 * step + 4];
-        assert_eq!(lanes.map(u64::from).as_slice(), want, "{name}: direct fill grids, cell {cell} row {step}");
+        assert_eq!(
+            lanes.map(u64::from).as_slice(),
+            want,
+            "{name}: direct fill grids, cell {cell} row {step}"
+        );
     }
 
     let (rows, _) = program.generate_trace(codes_a, codes_b, la, lb);
@@ -754,7 +764,11 @@ fn assert_air_matches_plaintext(name: &str, a: &OperandStrip, b: &OperandStrip, 
         let view: &MatmulTensixColumnsView<F> = values.borrow();
         let (cell, step) = (row / rows_per_cell, row % rows_per_cell);
         for (lane, columns) in view.lanes.iter().enumerate() {
-            assert_eq!(v(columns.grid), grids[cell][4 * step + lane], "{name}: cell {cell} row {step} lane {lane}");
+            assert_eq!(
+                v(columns.grid),
+                grids[cell][4 * step + lane],
+                "{name}: cell {cell} row {step} lane {lane}"
+            );
         }
         if step + 1 == rows_per_cell {
             let word = v(view.cell_result_f32_lo) | (v(view.cell_result_f32_hi) << 16);

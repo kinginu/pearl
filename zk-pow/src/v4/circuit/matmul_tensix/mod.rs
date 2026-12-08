@@ -10,9 +10,9 @@ pub mod ctl;
 pub(crate) mod forgery;
 #[cfg(test)]
 mod prove_tests;
-pub mod stark;
 #[cfg(test)]
 mod review_tests;
+pub mod stark;
 #[cfg(test)]
 mod tests;
 pub mod witness;

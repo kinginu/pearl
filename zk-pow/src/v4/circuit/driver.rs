@@ -79,8 +79,8 @@ use super::blake3_stark::columns::{NUM_BLAKE3_COLUMNS, NUM_BLAKE3_PUBLIC_INPUTS,
 use super::blake3_stark::stark::{Blake3KnownInputs, Blake3Program, Blake3Stark, Blake3TraceInputs, calloc_rows};
 use super::coefficient_stark::CoefficientStark;
 use super::ctl::{
-    NUM_B200_ALL_TABLES, NUM_H100_ALL_TABLES, NUM_TABLES, NUM_TENSIX_ALL_TABLES, Table, all_cross_table_lookups,
-    lut_inventories, lut_tables, num_all_tables,
+    NUM_B200_ALL_TABLES, NUM_H100_ALL_TABLES, NUM_TABLES, NUM_TENSIX_ALL_TABLES, Table, all_cross_table_lookups, lut_inventories,
+    lut_tables, num_all_tables,
 };
 use super::input_quant_stark::columns::{NUM_INPUT_QUANT_COLUMNS, NUM_INPUT_QUANT_PUBLIC_INPUTS};
 use super::input_quant_stark::stark::{InputQuantProgram, InputQuantStark};
@@ -1579,14 +1579,7 @@ mod tests {
             let (helpers, zs, _) = CrossTableLookup::num_ctl_helpers_zs_all(system.ctls(), table, config.num_challenges, 3);
             (starks[table].num_columns(), helpers, zs)
         };
-        let lut = |table: LutTable| {
-            NUM_TABLES
-                + system
-                    .committed_lut_tables()
-                    .iter()
-                    .position(|&t| t == table)
-                    .unwrap()
-        };
+        let lut = |table: LutTable| NUM_TABLES + system.committed_lut_tables().iter().position(|&t| t == table).unwrap();
         assert_eq!(area(Table::Matmul as usize), (375, 279, 21));
         assert_eq!(area(lut(LutTable::TensixAlign)), (49, 54, 3));
         assert_eq!(area(lut(LutTable::TensixShift)), (3, 0, 3));
