@@ -71,8 +71,8 @@ pub fn ctl_cell_results_looked_matmul_tensix<F: Field>() -> TableWithColumns<F> 
     )
 }
 
-/// The term limbs (MT4/MT5): `Y + 2^28 < 2^29`, `r' < 2^30`, `2P - 1 - r' < 2^30`. High limbs are
-/// scaled into RC16 (13 and 14 bits), as B200 does for its 10-bit carry limbs.
+/// The term limbs (MT4/MT5), high limbs scaled into RC16 as B200 does. This bounds the recomposed values,
+/// not the limbs: `Y + 2^28 < 2^29 + 57344`, and `r'`, `2P - 1 - r'` below `2^30 + 49152`.
 fn term_range_checks<F: Field>(t: &TermView<usize>, out: &mut Vec<LutLookup<F>>) {
     let scale = |bits: u64| F::from_canonical_u64(1 << (16 - bits));
     out.push(LutLookup::rc16(Column::single(t.value_lo)));

@@ -13,7 +13,7 @@
 //!
 //! Per lane: `A_j = round_half_away(P_j / 2^s_j)` with `s_j = anchor - (T_j + 19)`, 0 from 13,
 //! served whole by TENSIXALIGN; `S_L = sum of signed A_j`. Per step: `X = max(X_a, X_b, de)`,
-//! `Y_L = floor((2*S_L*2^13 + P_L) / 2*P_L)` (ties toward +inf), `W = floor((2D + P_d) / 2*P_d)`
+//! `Y_L = floor((2*S_L*2^13 + P_L) / (2*P_L))` (ties toward +inf), `W = floor((2D + P_d) / (2*P_d))`
 //! on the magnitude (ties away), `V = Y_a + Y_b +/- W`, then floor-normalise `|V|` to 24 bits,
 //! round half away on the magnitude, carry into the exponent: `R = X + width - 24 + carry`.
 //!
@@ -222,7 +222,8 @@ pub(crate) struct StepWitness {
     pub(crate) round_up: bool,
     pub(crate) round_slack: u64,
     pub(crate) round_carry: bool,
-    /// `R` before the PIP's flush/overflow tests (never triggered inside a cell).
+    /// `R` before the PIP's flush/overflow tests, which never trigger: every accumulator is `(0, 0, 0)`
+    /// or has `R in [86, 254]` and `D in [2^23, 2^24)`, by induction over steps.
     pub(crate) unbounded_exponent: i64,
     pub(crate) out: Fp32Triple,
 }
@@ -646,6 +647,8 @@ pub(crate) fn eval_matmul_tensix_constraints<V, S, E>(
 
     for s in 0..STEPS_PER_ROW {
         let st = &lv.steps[s];
+        // MT5 and MT7 take `de = 0 => D = 0` and `ds` a bit from the invariant at `unbounded_exponent`,
+        // which holds by induction across rows (MT11 zero path, MT12 chaining and first-row reset).
         let (ds, de, d) = if s == 0 {
             (lv.acc_in_sign, lv.acc_in_exponent, lv.acc_in_significand)
         } else {
@@ -656,7 +659,8 @@ pub(crate) fn eval_matmul_tensix_constraints<V, S, E>(
         let z = st.sum_is_zero;
         let not_z = eval.sub(one, z);
 
-        // ---- MT5 — accumulator term W = round_half_up(D / 2^(X - de)) (TENSIXSHIFT). ----
+        // ---- MT5 — accumulator term W = D / 2^(X - de) rounded half up on the magnitude, i.e. half
+        // away from zero once MT7 applies the sign (TENSIXSHIFT). ----
         eval_term(eval, &st.acc_term, d);
 
         // ---- MT6 — X attains one of X_a, X_b, de (">=" from the TENSIXSHIFT key domains). ----
