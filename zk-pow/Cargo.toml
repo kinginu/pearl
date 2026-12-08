@@ -10,6 +10,7 @@ crate-type = ["rlib"]
 [features]
 embedded_cache = [] # embedded verifier cache
 pyo3 = ["dep:pyo3", "pearl-blake3/pyo3"] # Python bindings support
+tensix_skeleton = [] # local only: Tensix matmul AIR skeleton
 
 [dependencies]
 serde_json = "1.0"

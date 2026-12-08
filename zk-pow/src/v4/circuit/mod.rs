@@ -54,6 +54,8 @@ pub mod input_quant_stark;
 pub mod luts;
 pub mod matmul_b200_stark;
 pub mod matmul_h100;
+#[cfg(feature = "tensix_skeleton")]
+pub mod matmul_tensix;
 pub mod pearl_program;
 pub mod scale_stark;
 pub mod unpredictability;
