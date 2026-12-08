@@ -12,6 +12,7 @@ pub const fn num_slots(table: LutTable) -> usize {
         LutTable::RneRnd => 26,      // one per slot = signed cut + 7, cut in [-7, 18]
         LutTable::ProdAlign15 => 59, // one per SHIFT in [0, 58]
         LutTable::B200Align => 72,   // one per REL in [0, 71]
+        LutTable::TensixAlign => 36, // one per SHIFT in [0, 35]
         LutTable::WidthNorm => 16,   // GROUP_SUM_ABS in [0, 2^20)
         LutTable::Pow2G => 4,        // carry, two gap ranges, normalization
         LutTable::Xor8 => 3,         // plain, rotate-by-12 and rotate-by-7 fragments
@@ -27,14 +28,14 @@ pub const fn lut_live_rows(table: LutTable) -> usize {
         // The logarithm ramp plus eight Gaussian classes (`log16_key`).
         LutTable::Log16 => 1 << 17,
         LutTable::Pair128 => 1 << 14,
-        LutTable::Int8Dec => 256,
+        LutTable::Int8Dec | LutTable::TensixShift => 256,
         LutTable::ExpInfo => 255, // keys [0, 254]; the inf/NaN field 255 has no row
         LutTable::Clamp22 => 601, // keys x + 400, x in [-400, 200]
         LutTable::Pow2D => 20,    // keys [0, 19]; the FMA's gap cap of 19 sets the domain
         LutTable::Pow2G | LutTable::Pow2Gb => 64,
         LutTable::Width32 => 32, // keys [1, 32] — a shifted ramp, no key 0 (see `generate`)
         LutTable::RneRnd => 1 << 17,
-        LutTable::ProdAlign15 | LutTable::B200Align | LutTable::WidthNorm => 1 << 16,
+        LutTable::ProdAlign15 | LutTable::B200Align | LutTable::TensixAlign | LutTable::WidthNorm => 1 << 16,
         LutTable::Fp32Tools => 780,
         LutTable::DownscaleThreshold | LutTable::DownscaleThresholdH100 => 1 << 15,
         LutTable::DownscaleRewrite => 1 << 16,
@@ -75,6 +76,18 @@ const fn num_key_columns(table: LutTable) -> usize {
     }
 }
 
+/// Stored aligned-value window of a product alignment table: `(first, count)`. Slots before
+/// `first` are exact multiples of its column, slots past the window are zero.
+pub(crate) const fn align_window(table: LutTable) -> (usize, usize) {
+    match table {
+        LutTable::ProdAlign15 => (7, 8),
+        LutTable::B200Align => (19, 8),
+        // Tensix products are multiples of 16 below 2^12, and rounding keeps one more slot.
+        LutTable::TensixAlign => (4, 9),
+        _ => panic!("not a product alignment table"),
+    }
+}
+
 /// Additional fixed columns, including Pow2G's two saturated keys.
 const fn num_value_columns(table: LutTable) -> usize {
     match table {
@@ -85,6 +98,7 @@ const fn num_value_columns(table: LutTable) -> usize {
         | LutTable::Clamp22
         | LutTable::Pow2D
         | LutTable::Pow2Gb
+        | LutTable::TensixShift
         | LutTable::Log16 => 1,
         LutTable::Width32 | LutTable::Width16 => 2,
         LutTable::Xor8 => 3, // x ^ y and its two high fragments
@@ -92,6 +106,7 @@ const fn num_value_columns(table: LutTable) -> usize {
         LutTable::WidthNorm => 6, // slot-zero outputs and four right-shifted ramps
         LutTable::Pow2G => 7,     // two saturated keys and five values
         LutTable::ProdAlign15 | LutTable::B200Align => 11, // eight truncations and three decode fields
+        LutTable::TensixAlign => 12, // nine roundings and three decode fields
         LutTable::RneRnd => 75,   // independent rounding outputs
         LutTable::Fp32Tools | LutTable::DownscaleRewrite => 2,
         LutTable::DownscaleThreshold => 6,
@@ -180,6 +195,7 @@ pub fn lut_slot_layout<F: Field>(table: LutTable, slot: usize) -> LutSlotLayout<
         | LutTable::Clamp22
         | LutTable::Pow2D
         | LutTable::Pow2Gb
+        | LutTable::TensixShift
         | LutTable::Log16 => (0, vec![Column::single(nk)]),
         LutTable::Width32 | LutTable::Width16 => (0, Column::singles([nk, nk + 1]).collect()),
         LutTable::Int8Dec => (0, Column::singles(nk..nk + 4).collect()),
@@ -195,25 +211,25 @@ pub fn lut_slot_layout<F: Field>(table: LutTable, slot: usize) -> LutSlotLayout<
                 vec![Column::single(nk), high, Column::constant(F::from_canonical_usize(slot))],
             )
         }
-        LutTable::ProdAlign15 | LutTable::B200Align => {
-            let shift = if table == LutTable::ProdAlign15 { 7 } else { 19 };
+        LutTable::ProdAlign15 | LutTable::B200Align | LutTable::TensixAlign => {
+            let (shift, stored) = align_window(table);
             let aligned = if slot <= shift {
                 Column::linear_combination([(1, F::from_canonical_u64(1 << (shift - slot)))])
-            } else if slot <= shift + 7 {
+            } else if slot < shift + stored {
                 Column::single(1 + slot - shift)
             } else {
                 Column::constant(F::ZERO)
             };
-            // key = a + 256*b. Columns 9, 10, 11 hold exponent, a, and product binade.
+            // key = a + 256*b. The three columns after the window hold exponent, a, and binade.
             let byte_inverse = F::from_canonical_u64(256).inverse();
             (
                 (slot as u64) << 16,
                 vec![
                     aligned,
-                    Column::single(9),
-                    Column::single(10),
-                    Column::linear_combination([(0, byte_inverse), (10, -byte_inverse)]),
-                    Column::single(11),
+                    Column::single(stored + 1),
+                    Column::single(stored + 2),
+                    Column::linear_combination([(0, byte_inverse), (stored + 2, -byte_inverse)]),
+                    Column::single(stored + 3),
                 ],
             )
         }

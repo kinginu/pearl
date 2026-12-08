@@ -46,7 +46,11 @@ fn device_inventories_select_their_matmul_tables() {
 }
 
 fn all_tables() -> std::collections::BTreeSet<LutTable> {
-    b200_tables().into_iter().chain(h100_tables()).collect()
+    b200_tables()
+        .into_iter()
+        .chain(h100_tables())
+        .chain(tensix_lut_tables())
+        .collect()
 }
 
 fn to_u64(x: F) -> u64 {
@@ -70,7 +74,7 @@ fn shapes_match_the_documented_layout_and_the_consumer_arities() {
             | LutTable::Pow2G => 2,
             LutTable::Xor8 => 3,
             LutTable::DownscaleThreshold | LutTable::DownscaleThresholdH100 | LutTable::Int8Dec | LutTable::RneRnd => 4,
-            LutTable::ProdAlign15 | LutTable::B200Align => 5,
+            LutTable::ProdAlign15 | LutTable::B200Align | LutTable::TensixAlign => 5,
             _ => 1,
         };
         assert_eq!(columns.len(), arity, "{table:?} arity");

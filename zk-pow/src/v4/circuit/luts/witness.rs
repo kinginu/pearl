@@ -139,7 +139,7 @@ impl LutMultiplicities {
             LutTable::RneRnd => fold(17),
             LutTable::DownscaleThreshold | LutTable::DownscaleThresholdH100 => fold(15),
             LutTable::DownscaleRewrite => fold(16),
-            LutTable::ProdAlign15 | LutTable::B200Align | LutTable::WidthNorm => fold(16),
+            LutTable::ProdAlign15 | LutTable::B200Align | LutTable::TensixAlign | LutTable::WidthNorm => fold(16),
             LutTable::Pow2G => match keys[0] {
                 0..=63 => Ok((0, keys[0] as usize)),
                 128..=191 => Ok((1, keys[0] as usize - 128)),

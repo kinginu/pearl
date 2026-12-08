@@ -50,6 +50,7 @@
 pub mod columns;
 pub mod ctl;
 pub mod stark;
+pub mod tensix;
 pub mod witness;
 
 pub use super::ctl::lut_cross_table_lookups;
@@ -57,9 +58,11 @@ pub use columns::{LutSlotLayout, lut_live_rows, lut_num_columns, lut_slot_layout
 pub use ctl::ctl_looked_lut_slot;
 pub use stark::{
     B200AlignStark, Bytes2Stark, Clamp22Stark, Div448Stark, ExpInfoStark, Int8DecStark, Log16Stark, LutStark, Pair128Stark,
-    Pow2DStark, Pow2GStark, Pow2GbStark, ProdAlign15Stark, QcastStark, Range16Stark, RneRndStark, Width16Stark, Width32Stark,
-    WidthNormStark, Xor8Stark, generate, lut_precommitted_values, lut_preprocessed_data, lut_preprocessed_inputs, lut_trace,
+    Pow2DStark, Pow2GStark, Pow2GbStark, ProdAlign15Stark, QcastStark, Range16Stark, RneRndStark, TensixAlignStark,
+    TensixShiftStark, Width16Stark, Width32Stark, WidthNormStark, Xor8Stark, generate, lut_precommitted_values,
+    lut_preprocessed_data, lut_preprocessed_inputs, lut_trace,
 };
+pub use tensix::{NUM_TENSIX_ALL_TABLES, NUM_TENSIX_LUT_TABLES, TENSIX_MATMUL_LUT_TABLES, tensix_lut_tables};
 pub use witness::{LutChecker, LutMultiplicities};
 
 /// The consensus lookup tables (every AIR lookup, range checks included,
@@ -145,6 +148,19 @@ pub enum LutTable {
     /// truncate-to-24-bits divisor/multiplier pair. Its key domain also proves
     /// `GROUP_SUM_WIDTH <= 32`, hence `GROUP_SUM_ABS < 2^32` through MB7.
     Width32,
+    /// The Tensix product decode and lane rounding, keyed
+    /// `OPERAND_CODES_A + 2^8*OPERAND_CODES_B + 2^16*SHIFT` with `SHIFT in [0, 35]` slot-folded;
+    /// values `(ALIGNED_PRODUCT, PRODUCT_EXPONENT, OPERAND_CODES_A, OPERAND_CODES_B, BINADE)`:
+    /// `ALIGNED_PRODUCT = ±round_half_up(P / 2^SHIFT)` (`P = 16*qa*qb <= 3600`, sign folded,
+    /// zero from shift 13), `PRODUCT_EXPONENT = Ea + Eb + 19 in [1, 35]` (sentinel 0 for zero
+    /// products), `BINADE` as B200ALIGN's. Negative shifts have no slot, which proves the lane
+    /// anchor is at least every product exponent. Rows of the rejected NaN codes cannot be
+    /// bound (see [`tensix`]).
+    TensixAlign,
+    /// Keyed `d in [0, 255]`, value `2^min(d, 29)`: the Tensix three-term alignment divisor.
+    /// The cap makes the rounded shift total (every term is below `2^28`), and missing
+    /// negative keys prove the common exponent is at least each term's exponent.
+    TensixShift,
     /// The shared policy score's significand-product width, keyed `P in [0, 2^16)`, values
     /// `(width(P), [P != 0])` — the bit length of a 16-bit product and its nonzero flag.
     /// InputQuant binds it on the summand's significand product to build the lambda scores;
