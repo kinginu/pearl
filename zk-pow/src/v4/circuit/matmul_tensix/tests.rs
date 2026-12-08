@@ -16,7 +16,7 @@ use starky::stark::Stark;
 use starky::stark_testing::{test_stark_circuit_constraints, test_stark_low_degree};
 
 use super::columns::*;
-use super::ctl::{TensixLut, matmul_tensix_lut_lookups};
+use super::ctl::matmul_tensix_lut_lookups;
 use super::stark::*;
 use crate::v4::circuit::luts::LutTable;
 use crate::v4::circuit::unpredictability::{magnitude_exponent, skip};
@@ -539,18 +539,18 @@ fn columns_of(rows: &[Row]) -> Vec<PolynomialValues<F>> {
 }
 
 /// Native mirror of every table the inventory reads.
-fn check_lookup(table: TensixLut, keys: &[u64], values: &[F]) -> Result<(), String> {
+fn check_lookup(table: LutTable, keys: &[u64], values: &[F]) -> Result<(), String> {
     let ensure = |ok: bool, msg: String| if ok { Ok(()) } else { Err(msg) };
     match table {
-        TensixLut::Shared(LutTable::Range16) => ensure(keys[0] < 1 << 16, format!("RC16 key {}", keys[0])),
-        TensixLut::Shared(LutTable::Bytes2) => ensure(keys[0] < 256 && keys[1] < 256, format!("BYTES2 {keys:?}")),
-        TensixLut::Shared(LutTable::Width32) => {
+        LutTable::Range16 => ensure(keys[0] < 1 << 16, format!("RC16 key {}", keys[0])),
+        LutTable::Bytes2 => ensure(keys[0] < 256 && keys[1] < 256, format!("BYTES2 {keys:?}")),
+        LutTable::Width32 => {
             let w = keys[0];
             ensure((1..=32).contains(&w), format!("WIDTH32 key {w}"))?;
             let want = [1u64 << w.saturating_sub(24), 1u64 << 24u64.saturating_sub(w)].map(F::from_canonical_u64);
             ensure(values == want, format!("WIDTH32 values at {w}"))
         }
-        TensixLut::TensixAlign => {
+        LutTable::TensixAlign => {
             let k = keys[0];
             let shift = k >> 16;
             ensure(shift < TENSIX_ALIGN_SLOTS, format!("TENSIXALIGN slot {shift}"))?;
@@ -569,7 +569,7 @@ fn check_lookup(table: TensixLut, keys: &[u64], values: &[F]) -> Result<(), Stri
             ];
             ensure(values == want, format!("TENSIXALIGN values at key {k:#x}"))
         }
-        TensixLut::TensixShift => {
+        LutTable::TensixShift => {
             ensure(keys[0] < 256, format!("TENSIXSHIFT key {}", keys[0]))?;
             ensure(
                 values == [F::from_canonical_u64(tensix_shift_power(keys[0]))],
@@ -641,6 +641,117 @@ fn tampered_lookup_columns_are_caught() {
             row[col] -= F::ONE;
         }
         assert!(!lookup_failures(&t, &pis).is_empty(), "{what} understated undetected");
+    }
+}
+
+/// Honest traces: the fixtures plus every model-vector cell.
+fn honest_traces() -> Vec<(String, Vec<Row>, [F; NUM_MATMUL_PUBLIC_INPUTS])> {
+    let mut out = Vec::new();
+    for (program, a, b) in fixtures() {
+        let (rows, pis) = trace_for(&program, &a, &b);
+        out.push((format!("{}x{}x{}", program.h, program.w, program.k), rows, pis));
+    }
+    for f in vectors().records("cell") {
+        let (a, b) = (hex_bytes(&f[3]), hex_bytes(&f[4]));
+        let (rows, pis) = trace_for(&S::new(1, 1, a.len()), &a, &b);
+        out.push((format!("cell {}", f[1]), rows, pis));
+    }
+    out
+}
+
+/// The committed tables serve every lookup of honest traces, and the looking and looked sides
+/// of each LUT channel are equal as multisets under the counted multiplicities.
+#[test]
+fn honest_lookups_balance_against_committed_tables() {
+    use starky::cross_table_lookup::debug_utils::check_ctls;
+
+    use crate::v4::circuit::ctl::{NUM_TABLES, Table, lut_cross_table_lookups};
+    use crate::v4::circuit::luts::{LutChecker, TENSIX_MATMUL_LUT_TABLES, lut_trace, num_slots, tensix_lut_tables};
+
+    let lookups = matmul_tensix_lut_lookups::<F>();
+    let inventory = [(Table::Matmul as usize, lookups.clone())];
+    let ctls = lut_cross_table_lookups::<F>(&TENSIX_MATMUL_LUT_TABLES, &inventory);
+    assert_eq!(ctls.len(), 5);
+    let per_row = |table: LutTable| lookups.iter().filter(|l| l.table == table).count() as u64;
+
+    let traces = honest_traces();
+    assert!(traces.len() >= 6);
+    let mut total_rows = 0;
+    for (name, rows, pis) in &traces {
+        let columns = columns_of(rows);
+        // The full device list, as the prover's walk uses it.
+        let mut checker = LutChecker::<F>::new(&tensix_lut_tables());
+        checker.check_trace(&lookups, &columns, pis, name).unwrap();
+        let mut counting = LutChecker::<F>::new(&tensix_lut_tables());
+        counting.count_trace(&lookups, &columns, pis, name).unwrap();
+
+        let n = rows.len() as u64;
+        total_rows += n;
+        let view = |r: &Row| -> MatmulTensixColumnsView<F> { *r.borrow() };
+        let nonzero_steps: u64 = rows
+            .iter()
+            .map(|r| view(r).steps.iter().filter(|s| s.sum_is_zero == F::ZERO).count() as u64)
+            .sum();
+        let mults = &checker.multiplicities;
+        assert_eq!(mults.table_total(LutTable::TensixAlign), 32 * n, "{name}");
+        assert_eq!(mults.table_total(LutTable::TensixShift), 6 * n, "{name}");
+        assert_eq!(mults.table_total(LutTable::Bytes2), 16 * n, "{name}");
+        assert_eq!(mults.table_total(LutTable::Width32), nonzero_steps, "{name}");
+        assert!(mults.table_total(LutTable::Range16) <= per_row(LutTable::Range16) * n);
+        for table in tensix_lut_tables() {
+            assert_eq!(
+                mults.table_total(table),
+                counting.multiplicities.table_total(table),
+                "{name} {table:?}"
+            );
+            if !TENSIX_MATMUL_LUT_TABLES.contains(&table) {
+                assert_eq!(mults.table_total(table), 0, "{name} {table:?}");
+            }
+        }
+
+        // Batch layout: the six main tables (only Matmul populated), then the five LUT AIRs.
+        let mut batch: Vec<Vec<PolynomialValues<F>>> = vec![Vec::new(); NUM_TABLES];
+        batch[Table::Matmul as usize] = columns;
+        for table in TENSIX_MATMUL_LUT_TABLES {
+            batch.push(lut_trace::<F>(table, mults.table_columns(table)));
+        }
+        let mut public_inputs = vec![Vec::new(); batch.len()];
+        public_inputs[Table::Matmul as usize] = pis.to_vec();
+        check_ctls(&batch, &public_inputs, &ctls, &Default::default());
+
+        // Negative control on the first trace: one miscounted multiplicity unbalances its channel.
+        if total_rows == n {
+            for (position, table) in [(2usize, LutTable::TensixAlign), (3, LutTable::TensixShift)] {
+                let mut tampered = batch.clone();
+                let columns = &mut tampered[NUM_TABLES + position];
+                let multiplicity = columns.len() - num_slots(table);
+                let row = columns[multiplicity].values.iter().position(|&m| m != F::ZERO).unwrap();
+                columns[multiplicity].values[row] += F::ONE;
+                let channel = std::slice::from_ref(&ctls[position]);
+                let result = std::panic::catch_unwind(|| check_ctls(&tampered, &public_inputs, channel, &Default::default()));
+                assert!(result.is_err(), "{table:?} miscount undetected");
+            }
+        }
+    }
+    println!("balanced {} traces, {total_rows} rows", traces.len());
+}
+
+/// A trace with a rejected operand code has no committed row to bind.
+#[test]
+fn rejected_operand_codes_are_not_served() {
+    use crate::v4::circuit::luts::{LutChecker, tensix_lut_tables};
+
+    let lookups = matmul_tensix_lut_lookups::<F>();
+    for code in [0x7Fu8, 0xFF] {
+        let program = S::new(1, 1, 32);
+        let mut a = vec![0x38u8; 32];
+        let b = vec![0x40u8; 32];
+        a[11] = code;
+        let (rows, pis) = trace_for(&program, &a, &b);
+        let error = LutChecker::<F>::new(&tensix_lut_tables())
+            .check_trace(&lookups, &columns_of(&rows), &pis, "rejected")
+            .unwrap_err();
+        assert!(error.contains("TensixAlign") && error.contains("row 0"), "{error}");
     }
 }
 
