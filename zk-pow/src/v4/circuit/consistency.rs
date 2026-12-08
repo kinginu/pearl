@@ -43,6 +43,8 @@ use super::matmul_b200_stark::{MatmulB200ColumnsView, MatmulStarkB200};
 use super::matmul_h100::columns::NUM_MATMUL_COLUMNS;
 use super::matmul_h100::ctl::matmul_lut_lookups;
 use super::matmul_h100::{MatmulColumnsView, MatmulStarkH100};
+use super::matmul_tensix::ctl::matmul_tensix_lut_lookups;
+use super::matmul_tensix::{MatmulStarkTensix, MatmulTensixColumnsView, NUM_MATMUL_TENSIX_COLUMNS};
 use super::scale_stark::columns::NUM_SCALE_COLUMNS;
 use super::scale_stark::ctl::scale_lut_lookups;
 use super::scale_stark::stark::{ScaleProgram, ScaleRowTuple, ScaleStark};
@@ -68,6 +70,7 @@ const D: usize = 2;
 enum MatmulRows {
     H100(Vec<[F; NUM_MATMUL_COLUMNS]>),
     B200(Vec<[F; NUM_MATMUL_B200_COLUMNS]>),
+    Tensix(Vec<[F; NUM_MATMUL_TENSIX_COLUMNS]>),
 }
 
 impl MatmulRows {
@@ -75,6 +78,7 @@ impl MatmulRows {
         match self {
             Self::H100(rows) => columns(rows),
             Self::B200(rows) => columns(rows),
+            Self::Tensix(rows) => columns(rows),
         }
     }
 
@@ -82,6 +86,7 @@ impl MatmulRows {
         match self {
             Self::H100(rows) => rows.len(),
             Self::B200(rows) => rows.len(),
+            Self::Tensix(rows) => rows.len(),
         }
     }
 }
@@ -593,7 +598,19 @@ pub(crate) fn build_fixture_from_job(header: IncompleteBlockHeader, proof: Plain
             }
             (MatmulRows::B200(rows), pis.to_vec())
         }
-        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+        Device::Tensix => {
+            let stark = MatmulStarkTensix::<F, D>::new(h, w, k);
+            let (rows, pis) = stark.generate_trace(&codes(false), &codes(true), &lambdas(false), &lambdas(true));
+            for r in &rows {
+                let v: &MatmulTensixColumnsView<F> = r.borrow();
+                if v.is_cell_final == F::ONE && v.is_padding == F::ZERO {
+                    let cell = to_u64(v.out_row) as usize * w + to_u64(v.out_col) as usize;
+                    cell_words[cell] = (to_u64(v.cell_result_f32_lo) | (to_u64(v.cell_result_f32_hi) << 16)) as u32;
+                    cell_skips[cell] = to_u64(v.cell_skips);
+                }
+            }
+            (MatmulRows::Tensix(rows), pis.to_vec())
+        }
     };
 
     // ---- XorFoldStark: fold Matmul's cell results into the 16 lottery lanes — the
@@ -803,7 +820,7 @@ fn check_job_balances_every_ctl_channel(fx: Fp8Fixture) {
     let matmul_lookups = match fx.scale.device {
         Device::H100 => matmul_lut_lookups::<F>(),
         Device::B200 => matmul_b200_lut_lookups::<F>(),
-        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+        Device::Tensix => matmul_tensix_lut_lookups::<F>(),
     };
     checker
         .check_trace(&matmul_lookups, &traces[3], &fx.public_inputs[3], "Matmul")
@@ -825,7 +842,7 @@ fn check_job_balances_every_ctl_channel(fx: Fp8Fixture) {
     let matmul_table = match fx.scale.device {
         Device::H100 => LutTable::ProdAlign15,
         Device::B200 => LutTable::B200Align,
-        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+        Device::Tensix => LutTable::TensixAlign,
     };
     assert_eq!(mults.table_total(matmul_table), (32 * fx.mat_rows.len()) as u64);
 
@@ -860,6 +877,9 @@ fn check_job_balances_every_ctl_channel(fx: Fp8Fixture) {
         MatmulRows::B200(rows) => {
             assert_constraints!(MatmulStarkB200::<F, D>::new(h, w, k), rows, pis[3], "Matmul")
         }
+        MatmulRows::Tensix(rows) => {
+            assert_constraints!(MatmulStarkTensix::<F, D>::new(h, w, k), rows, pis[3], "Matmul")
+        }
     }
     assert_constraints!(XorFoldStark::<F, D>::new(fx.xor_fold), &fx.xf_rows, pis[4], "XorFold");
 
@@ -883,6 +903,36 @@ fn one_job_balances_every_ctl_channel() {
 fn one_hopper_quantization_job_balances_every_ctl_channel() {
     let (header, mut proof) = fixture_job();
     proof.job.common.device = Device::H100;
+    check_job_balances_every_ctl_channel(build_fixture_from_job(header, proof));
+}
+
+/// Tensix's Matmul trace and lookup tables across the actual CTL channels, on the square,
+/// padded-geometry, `k % 32` and MoE fixtures.
+#[test]
+fn one_tensix_job_balances_every_ctl_channel() {
+    let (header, mut proof) = fixture_job();
+    proof.job.common.device = Device::Tensix;
+    check_job_balances_every_ctl_channel(build_fixture_from_job(header, proof));
+}
+
+#[test]
+fn one_tensix_asymmetric_job_balances_every_ctl_channel() {
+    let (header, mut proof) = fixture_job_asym();
+    proof.job.common.device = Device::Tensix;
+    check_job_balances_every_ctl_channel(build_fixture_from_job(header, proof));
+}
+
+#[test]
+fn one_tensix_k_mod_32_job_balances_every_ctl_channel() {
+    let (header, mut proof) = fixture_job_k32();
+    proof.job.common.device = Device::Tensix;
+    check_job_balances_every_ctl_channel(build_fixture_from_job(header, proof));
+}
+
+#[test]
+fn one_tensix_moe_job_balances_every_ctl_channel() {
+    let (header, mut proof) = fixture_job_moe();
+    proof.job.common.device = Device::Tensix;
     check_job_balances_every_ctl_channel(build_fixture_from_job(header, proof));
 }
 

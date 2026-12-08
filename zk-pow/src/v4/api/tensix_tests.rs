@@ -677,3 +677,144 @@ fn plain_proof_verifies_only_under_the_committed_device() {
         );
     }
 }
+
+// ---- The matmul AIR against the plaintext replay and census ----
+
+/// The rebuilt operand strips of a fixture case (`policy_matches_python_port` checks them).
+fn case_strips(case: &PolicyCase) -> (OperandStrip, OperandStrip) {
+    let quant = Fp8E4M3Quant::new(Device::Tensix);
+    let (k, h, w) = (case.k, case.h, case.w);
+    let key = |field: &str| -> Hash256 { hex_bytes(case.field(field)).try_into().unwrap() };
+    let (key_a, key_b) = (key("key_a"), key("key_b"));
+    let noise_a = OperandNoise {
+        e: noise_lines(&key_a, 0, 0, h),
+        f: noise_lines(&key_b, 0, 1, k),
+    };
+    let noise_b = OperandNoise {
+        e: noise_lines(&key_b, 1, 0, w),
+        f: noise_lines(&key_b, 1, 1, k),
+    };
+    let build = |(ints, scales): &(Vec<i8>, Vec<u16>), rows: usize, noise: &OperandNoise| {
+        let clean = open_prequant(ints, scales, rows, k, BLOCK_SIZE).unwrap();
+        let norms = exact_norms(ints, scales, rows, k, BLOCK_SIZE).unwrap();
+        let built = quant.noisy_quantize(ints, scales, noise, &norms).unwrap();
+        OperandStrip { clean, built }
+    };
+    (build(&case.a, h, &noise_a), build(&case.b, w, &noise_b))
+}
+
+/// Runs both trace generators on one tile and compares every cell word, every lane grid and
+/// every skip count with the plaintext replay and census. Returns the skippable total.
+fn assert_air_matches_plaintext(name: &str, a: &OperandStrip, b: &OperandStrip, la: &[u64], lb: &[u64], k: usize) -> u64 {
+    use core::borrow::Borrow;
+
+    use plonky2::field::goldilocks_field::GoldilocksField as F;
+    use plonky2::field::types::PrimeField64;
+
+    use crate::v4::circuit::matmul_tensix::{MatmulStarkTensix, MatmulTensixColumnsView};
+    use crate::v4::circuit::unpredictability::skip;
+
+    let (h, w) = (a.built.noised_part.len() / k, b.built.noised_part.len() / k);
+    let (codes_a, codes_b) = (&a.built.noised_part, &b.built.noised_part);
+    let tile: Vec<u32> = Device::Tensix
+        .matmul_fp8(codes_a, codes_b, None, h, w, k)
+        .unwrap()
+        .iter()
+        .map(|x| x.to_bits())
+        .collect();
+    let (census_tile, grids) = JackpotPolicy::for_device(Device::Tensix).census_grids(a, b, k, h, w).unwrap();
+    assert_eq!(tile, census_tile.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "{name}");
+    let cell_skips: Vec<u64> = (0..h * w)
+        .map(|cell| {
+            (0..k)
+                .filter(|&u| skip(la[cell / w * k + u], lb[cell % w * k + u], grids[cell][u / TENSIX_LANE_PRODUCTS]))
+                .count() as u64
+        })
+        .collect();
+
+    let program = MatmulStarkTensix::<F, 2>::new(h, w, k);
+    let rows_per_cell = program.rows_per_cell();
+    let witness = program.generate_witness(codes_a, codes_b, la, lb, false);
+    assert_eq!(witness.fill.cell_words, tile, "{name}: direct fill cell words");
+    assert_eq!(witness.fill.census.cell_skips, cell_skips, "{name}: direct fill skips");
+    for (row, lanes) in witness.fill.census.lane_grids.iter().enumerate() {
+        let (cell, step) = (row / rows_per_cell, row % rows_per_cell);
+        let want = &grids[cell][4 * step..4 * step + 4];
+        assert_eq!(lanes.map(u64::from).as_slice(), want, "{name}: direct fill grids, cell {cell} row {step}");
+    }
+
+    let (rows, _) = program.generate_trace(codes_a, codes_b, la, lb);
+    let v = |x: F| x.to_canonical_u64();
+    for (row, values) in rows[..program.live_rows()].iter().enumerate() {
+        let view: &MatmulTensixColumnsView<F> = values.borrow();
+        let (cell, step) = (row / rows_per_cell, row % rows_per_cell);
+        for (lane, columns) in view.lanes.iter().enumerate() {
+            assert_eq!(v(columns.grid), grids[cell][4 * step + lane], "{name}: cell {cell} row {step} lane {lane}");
+        }
+        if step + 1 == rows_per_cell {
+            let word = v(view.cell_result_f32_lo) | (v(view.cell_result_f32_hi) << 16);
+            assert_eq!(word as u32, tile[cell], "{name}: cell {cell} word");
+            assert_eq!(v(view.cell_skips), cell_skips[cell], "{name}: cell {cell} skips");
+        }
+    }
+    cell_skips.iter().sum()
+}
+
+/// The AIR's witness and the plaintext verifier are independent ports of the model: on
+/// every policy fixture case they agree on the tile, the lane grids and the skip census.
+#[test]
+fn tensix_air_matches_the_plaintext_replay_and_census_on_the_policy_fixture() {
+    use crate::v4::circuit::unpredictability::lambda;
+
+    for case in &policy_cases() {
+        let (a, b) = case_strips(case);
+        let lambdas = |side: &OperandStrip| -> Vec<u64> {
+            side.clean
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| lambda(Device::Tensix, side.built.alpha[i / case.k], x, side.built.l2[i / case.k]))
+                .collect()
+        };
+        let skippable = assert_air_matches_plaintext(&case.name, &a, &b, &lambdas(&a), &lambdas(&b), case.k);
+        assert_eq!(skippable, case.field("skippable").parse::<u64>().unwrap(), "{}", case.name);
+    }
+}
+
+/// The same agreement on raw code tiles: padded and unpadded geometries, every byte family,
+/// empty lanes and all-zero cells.
+#[test]
+fn tensix_air_matches_the_plaintext_replay_and_census_on_code_tiles() {
+    let strip = |codes: Vec<u8>| OperandStrip {
+        clean: Vec::new(),
+        built: crate::v4::api::quantization::BuiltRows {
+            noised_part: codes,
+            alpha: Vec::new(),
+            beta: Vec::new(),
+            l2: Vec::new(),
+        },
+    };
+    let mut rng = SplitMix64(0x7E45_1C0D);
+    let mut total = 0;
+    for (h, w, k, family) in [
+        (3usize, 5usize, 128usize, byte_realistic as fn(u64) -> u8),
+        (2, 2, 1024, byte_uniform),
+        (4, 4, 64, byte_sparse),
+        (1, 1, 4096, byte_realistic),
+        (5, 3, 32, byte_uniform),
+        (2, 7, 2080, byte_sparse),
+        (16, 16, 1024, byte_realistic),
+    ] {
+        let mut codes = |len: usize| -> Vec<u8> { (0..len).map(|_| family(rng.next())).collect() };
+        let (mut a, mut b) = (codes(h * k), codes(w * k));
+        // An all-zero cell, an empty lane and an empty step inside live cells.
+        a[..k].fill(0);
+        b[k / 2..k / 2 + 8].fill(0x80);
+        if k >= 64 {
+            b[(w - 1) * k + 16..(w - 1) * k + 32].fill(0);
+        }
+        let mut lambdas = |len: usize| -> Vec<u64> { (0..len).map(|_| 12_928 + rng.next() % 41_280).collect() };
+        let (la, lb) = (lambdas(h * k), lambdas(w * k));
+        total += assert_air_matches_plaintext(&format!("{h}x{w}x{k}"), &strip(a), &strip(b), &la, &lb, k);
+    }
+    assert!(total > 0, "the code tiles must exercise the skip census");
+}
