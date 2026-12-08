@@ -540,7 +540,7 @@ mod tests {
 
     #[test]
     fn sigma_floor_is_correct_for_every_device() {
-        for device in Device::ALL_PLAIN {
+        for device in Device::IMPLEMENTED {
             assert_eq!(JackpotPolicy::for_device(device).rms_min_a, 4.0);
             assert_eq!(JackpotPolicy::for_device(device).rms_min_b, 8.0);
         }

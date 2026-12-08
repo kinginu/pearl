@@ -153,18 +153,19 @@ impl TryFrom<u8> for Quant {
 pub enum Device {
     H100 = 0,
     B200 = 1,
-    /// Tenstorrent Blackhole Tensix matrix unit. Plaintext verification only:
-    /// the STARK backend has no arm for it yet.
+    /// Tenstorrent Blackhole Tensix matrix unit. Verified in plaintext and by the STARK;
+    /// accepted by nodes and pools only once it is in [`Self::ALL`].
     Tensix = 4,
 }
 
 impl Device {
-    /// Devices with a setup in the shipped verifier cache.
+    /// Devices with a pinned setup in the shipped verifier cache: the only devices whose
+    /// blocks and shares are accepted.
     pub const ALL: [Self; 2] = [Self::H100, Self::B200];
 
-    /// Every device with plain and STARK verification; a superset of [`Self::ALL`]. Tensix
-    /// proofs verify only against a setup built by the caller: the shipped cache has none.
-    pub const ALL_PLAIN: [Self; 3] = [Self::H100, Self::B200, Self::Tensix];
+    /// Every device the library implements, plaintext and STARK; a superset of [`Self::ALL`].
+    /// A device outside `ALL` verifies only against a setup the caller builds.
+    pub const IMPLEMENTED: [Self; 3] = [Self::H100, Self::B200, Self::Tensix];
 
     /// Base-two logarithm of the protocol noise-to-signal ratio used by
     /// quantization, jackpot-policy thresholds, and their matching AIR
@@ -1503,7 +1504,7 @@ mod tests {
         for value in (0..=u8::MAX).filter(|value| ![0, 1, 4].contains(value)) {
             assert!(Device::try_from(value).is_err(), "{value}");
         }
-        for device in Device::ALL_PLAIN {
+        for device in Device::IMPLEMENTED {
             assert_eq!(Device::try_from(device as u8).unwrap(), device);
         }
         assert!(HashId::try_from(4u8).is_err());
@@ -1549,7 +1550,7 @@ mod tests {
 
     #[test]
     fn wire_roundtrip_and_truncation_reject() {
-        for device in Device::ALL_PLAIN {
+        for device in Device::IMPLEMENTED {
             let mut dense = dense_params();
             dense.job.common.device = device;
             let mut moe = moe_params();

@@ -12,7 +12,7 @@
 //! exponent, 0 for a lane without a live product), and every step exponent (`X`, `de`,
 //! `out_exponent`) is an FP32 exponent field.
 //!
-//! The constraint labels (MT1..MT16) refer to `DESIGN.md` and `super::stark`.
+//! The constraint labels (MT1..MT16) are those of the `super::stark` module docs.
 
 use crate::v4::circuit::columns_view::columns_view;
 
@@ -141,7 +141,7 @@ pub struct MatmulTensixColumnsView<T: Copy> {
     pub cell_result_f32_lo: T,
     pub cell_result_f32_hi: T,
 
-    // ---- Census (MT14..MT16): Hopper constants, exact lane anchor (DESIGN.md). ----
+    // ---- Census (MT14..MT16): shared binade and grid biases, exact lane anchor. ----
     /// `e(M) + 139`, constant over the cell, lower-bounded by every product and step output.
     pub e_cell: T,
     pub cell_nonzero: T,

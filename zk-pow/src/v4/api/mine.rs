@@ -110,7 +110,7 @@ mod tests {
             nbits: 0x1e0fffff, // About one quarter of 16x16x1024 tickets win.
             ..Default::default()
         };
-        for device in Device::ALL_PLAIN {
+        for device in Device::IMPLEMENTED {
             let proof = mine(&header, &parent, device).unwrap();
             assert_eq!(proof.job.common.device, device);
             verify_plain_proof(&header, &proof, None).unwrap();

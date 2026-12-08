@@ -1,7 +1,8 @@
 //! Proves the Tensix (`MatMul_TENSIX`) FP8 E4M3 accumulation, two `MVMUL` steps per row.
 //!
-//! Normative model: `pip-9999.md`, section `MatMul_TENSIX`. Design and constraint numbering:
-//! `DESIGN.md` (MT1..MT16). Everything here mirrors `matmul_b200_stark::stark`.
+//! The normative model is the PIP's `MatMul_TENSIX` section; `api::utils::Tensix` is the
+//! plaintext verifier's port of it. Schedule, operand keys and public inputs are B200's
+//! (`matmul_b200_stark::stark`).
 //!
 //! # Decode and products
 //!
@@ -17,11 +18,58 @@
 //! on the magnitude (ties away), `V = Y_a + Y_b +/- W`, then floor-normalise `|V|` to 24 bits,
 //! round half away on the magnitude, carry into the exponent: `R = X + width - 24 + carry`.
 //!
-//! # Status
+//! # Constraint groups
 //!
-//! Arithmetic constraints MT1..MT16 are implemented; lookup-borne facts are declared in
-//! `super::ctl` against the committed tables of `luts::tensix`. `circuit::ctl` and
-//! `circuit::driver` wire the table into Tensix batches.
+//! MT0..MT16 label the groups below, here and in `super::columns` and `super::ctl`. A lookup
+//! named in a group is declared in `super::ctl` and holds only in the batch proof, not in a
+//! proof of this table alone. Apart from MT3's product, which is only tested for zero, both
+//! sides of every identity stay below `2^59`, under the field size, so each holds over the
+//! integers.
+//!
+//! - MT0, schedule: B200's MS1..MS14, unchanged; it supplies `is_cell_final`, `is_padding` and
+//!   the operand keys.
+//! - MT1, products: one TENSIXALIGN lookup per product, keyed `a + 2^8 b + 2^16 (anchor - E_j)`.
+//!   The table echoes both codes, so the row is that pair's, and the key domain forces
+//!   `anchor - E_j` to be a slot in `[0, 35]`; `A_j`, `E_j` and the product binade are the row's
+//!   values. Padding rows have `E_j = 0`.
+//! - MT2, liveness: `live` is a bit, `(1 - live) anchor = 0` sets it for a nonzero anchor, and
+//!   RC16(`anchor - live`) rules out `live = 1` at anchor 0. The same check makes the rows of the
+//!   rejected codes unbindable: their exponent `TENSIX_REJECT_EXPONENT` needs a larger anchor.
+//! - MT3, anchor: running products make `prod_j (anchor - E_j) = 0`, so the anchor is some `E_j`;
+//!   with MT1's `anchor >= E_j` it is the maximum, and 0 for a lane without a live product.
+//! - MT4, lane terms: with `x = S_L 2^13` and `P = 2^min(X - X_L, 29)` from TENSIXSHIFT, the
+//!   identities `2x + P = 2P Y + r'` and `r' + b + 1 = 2P` over range-checked limbs give
+//!   `0 <= r' < 2P`, so `Y = floor((2x + P) / 2P)`: nearest, ties toward `+inf`. The cap 29
+//!   agrees with the PIP's `min(n, 31)` because `|x| < 2^28` (asserted below).
+//! - MT5, accumulator term: the same gadget on the accumulator significand `D` with key
+//!   `X - de`; MT7 applies the sign afterwards, so ties go away from zero.
+//! - MT6, common exponent: `(X - X_a)(X - X_b)(X - de) = 0` puts `X` in that set, and the
+//!   TENSIXSHIFT key domain `[0, 255]` of MT4 and MT5 makes it at least each.
+//! - MT7, sum: `sum_abs = (1 - 2 sign)(Y_a + Y_b + (1 - 2 ds) W)` with a zero flag; the flag
+//!   forces `V = 0` and, through MT11, `+0`; without it MT8 makes `V` nonzero with that sign.
+//! - MT8, width: WIDTH32 binds the width to `trunc` and `lift`; `|V| lift = q trunc + rem` with
+//!   `q in [2^23, 2^24)` (two range checks on its high limb) and `rem < trunc` admits one width.
+//! - MT9, rounding: the range-checked `slack = (2 ru - 1)(2 rem - trunc) + ru - 1` forces
+//!   `round_up = [2 rem >= trunc]`, half away from zero on the magnitude.
+//! - MT10, carry: `c (q + ru - 2^24) = 0` and `(1 - c)((2^24 - q - ru) inv - 1) = 0` give
+//!   `c = [q + ru = 2^24]`.
+//! - MT11, output: `R = X + width - 24 + carry` with the rounded significand and the sign, or
+//!   `(0, 0, 0)` for `V = 0`; RC16(`254 - R`) keeps it finite. By induction over steps every
+//!   accumulator is `+0` or normal with `R >= 86`, which MT5 and MT7 rely on.
+//! - MT12, chaining: step 1 reads step 0's output in the row; step 0 reads the previous row's
+//!   step-1 output, reset to `+0` after a cell-final row and on the first row.
+//! - MT13, cell result: at cell-final rows two 16-bit limbs hold the FP32 word of the output, 0
+//!   for `+0`; the cell-result channel exports them to XorFold.
+//! - MT14, census bounds: `e_cell` is constant over the cell and at least every product binade
+//!   and every nonzero step's `R + OUTPUT_BINADE_OFFSET`; a lane grid is at least `e_cell` and,
+//!   for a live lane, `anchor + LANE_ANCHOR_GRID_OFFSET`; `cell_nonzero = 0` zeroes all of them.
+//!   Only lower bounds are enforced, and raising any of them can only add skips.
+//! - MT15, skip flags: a product flagged as not skipped needs RC16(`lambda_a + lambda_b - 128
+//!   grid - SKIP_THRESHOLD_OFFSET`), the PIP's non-skip condition at a grid at least the census's.
+//! - MT16, skip count: a running sum of the flags reset at cell starts; the cell-final value is
+//!   exported, and a larger count can only fail XorFold's budget check.
+//!
+//! `circuit::ctl` and `circuit::driver` wire the table into Tensix batches.
 
 use core::borrow::Borrow;
 use std::marker::PhantomData;
@@ -79,7 +127,7 @@ const SIG24_LIMIT: u64 = 1 << 24;
 const OUT_WIDTH: u64 = 24;
 
 // ==================================================================================================
-// Program and native model (ported from `tensix_replay.rs`, written in the AIR's terms)
+// Program and native model (the PIP's hardware-bit model, written in the AIR's terms)
 // ==================================================================================================
 
 /// The Tensix AIR for one FP8 matmul `out[r, c] = sum_t A[r, t] * B[c, t]`.

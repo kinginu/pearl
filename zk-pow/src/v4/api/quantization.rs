@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn scale_constants_double_rounding_is_exact() {
-        for device in Device::ALL_PLAIN {
+        for device in Device::IMPLEMENTED {
             let quant = Fp8E4M3Quant::new(device);
             for r in 1..=4096usize {
                 assert_eq!(

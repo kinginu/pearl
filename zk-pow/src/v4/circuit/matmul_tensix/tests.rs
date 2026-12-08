@@ -29,7 +29,7 @@ type S = MatmulStarkTensix<F, D>;
 type Row = [F; NUM_MATMUL_TENSIX_COLUMNS];
 
 // ==================================================================================================
-// Reference: literal port of `tensix_replay.rs` (hardware-bit form), independent of `stark.rs`.
+// Reference: literal port of the PIP's hardware-bit model, independent of `stark.rs`.
 // ==================================================================================================
 
 pub(super) mod reference {
@@ -934,7 +934,7 @@ fn constraint_census_by_degree() {
     println!("constraints total: {total}; columns: {NUM_MATMUL_TENSIX_COLUMNS}");
     assert!(counter.counts.keys().all(|&(_, d)| d <= 3));
 
-    // The same census for the existing device AIRs, for DESIGN.md's comparison.
+    // The same census for the existing device AIRs, for comparison.
     use crate::v4::circuit::matmul_b200_stark::columns::NUM_MATMUL_B200_COLUMNS;
     use crate::v4::circuit::matmul_h100::columns::NUM_MATMUL_COLUMNS;
     let ones = vec![1usize; NUM_MATMUL_B200_COLUMNS];

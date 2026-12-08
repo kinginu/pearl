@@ -338,12 +338,13 @@ fn device_constants_follow_the_specification() {
     assert_eq!(tensix.liveness_code_shift(), h100.liveness_code_shift());
     assert_eq!(tensix.sigma_encoding_offset(), h100.sigma_encoding_offset());
     assert_eq!(tensix.downscale_g(), h100.downscale_g());
-    assert!(Device::ALL.into_iter().all(|device| Device::ALL_PLAIN.contains(&device)));
-    assert!(Device::ALL_PLAIN.contains(&tensix) && !Device::ALL.contains(&tensix));
+    assert!(Device::ALL.into_iter().all(|device| Device::IMPLEMENTED.contains(&device)));
+    assert!(Device::IMPLEMENTED.contains(&tensix) && !Device::ALL.contains(&tensix));
 }
 
 /// A Tensix statement derives a STARK job, but the verifier cache has no Tensix setup and
-/// never compiles one: a published Tensix proof is rejected before it is decoded.
+/// never compiles one: a published Tensix statement is decoded and checked, then rejected at
+/// the setup lookup, before any proof bytes are read.
 #[test]
 fn tensix_derives_a_stark_statement_and_rejects_without_a_cached_setup() {
     let statement = sample_dense_statement_for_device(Device::Tensix).unwrap();
@@ -694,7 +695,7 @@ fn plain_shares_require_a_shipped_verifier_setup() {
         ..Default::default()
     };
     let mut rng = ChaCha8Rng::seed_from_u64(0x5A4E);
-    for device in Device::ALL_PLAIN {
+    for device in Device::IMPLEMENTED {
         let proof = mine_with_rng(&header, &parent, device, &mut rng).unwrap();
         verify_plain_proof(&header, &proof, None).unwrap();
         let share = verify_plain_share(&header, &proof, None);

@@ -1,8 +1,8 @@
 //! Tenstorrent Tensix (`MatMul_TENSIX`) FP8 matrix-multiplication AIR.
 //!
 //! Each row proves two `MVMUL` steps (32 products, four 8-product lanes) and chains the FP32
-//! accumulator; cell-final rows emit the FP32 cell result. Design, constraint list (MT1..MT16)
-//! and remaining work: `DESIGN.md` next to this module's canonical copy.
+//! accumulator; cell-final rows emit the FP32 cell result. [`stark`] documents the arithmetic
+//! and the constraint groups MT0..MT16; [`ctl`] declares the lookups that carry part of them.
 
 pub mod columns;
 pub mod ctl;

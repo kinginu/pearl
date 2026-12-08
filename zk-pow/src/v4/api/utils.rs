@@ -995,7 +995,7 @@ mod tests {
         for (i, code) in b[32..64].iter_mut().enumerate() {
             *code = if i % 2 == 0 { 0x38 } else { 0xb8 };
         }
-        for device in Device::ALL_PLAIN {
+        for device in Device::IMPLEMENTED {
             let expected: Vec<u32> = device
                 .matmul_fp8(&a, &b, None, m, n, MMA_GROUP_PRODUCTS)
                 .unwrap()
@@ -1017,7 +1017,7 @@ mod tests {
             .flat_map(|code| std::iter::repeat_n(code, MMA_GROUP_PRODUCTS))
             .collect();
         let rows = uniform_rows.len() / MMA_GROUP_PRODUCTS;
-        for device in Device::ALL_PLAIN {
+        for device in Device::IMPLEMENTED {
             let expected: Vec<u32> = device
                 .matmul_fp8(&uniform_rows, &uniform_rows, None, rows, rows, MMA_GROUP_PRODUCTS)
                 .unwrap()
@@ -1052,7 +1052,7 @@ mod tests {
             for (m, n) in [(3, 1025), (0, 0), (0, 1), (1, 0)] {
                 let a = codes(m * rank);
                 let b = codes(n * rank);
-                for device in Device::ALL_PLAIN {
+                for device in Device::IMPLEMENTED {
                     let actual = device.matmul_fp8_parallel(&a, &b, m, n, rank);
                     match device.matmul_fp8(&a, &b, None, m, n, rank) {
                         Ok(values) => {
