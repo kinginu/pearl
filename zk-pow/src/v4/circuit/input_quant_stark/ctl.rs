@@ -786,7 +786,7 @@ mod tests {
 
     #[test]
     fn lookup_shapes_and_counts_match_each_device() {
-        for device in [Device::H100, Device::B200] {
+        for device in [Device::H100, Device::B200, Device::Tensix] {
             let lookups = input_quant_lut_lookups::<F>(device);
             let count = |table| lookups.iter().filter(|lookup| lookup.table == table).count();
             assert_eq!(lookups.len(), 192);

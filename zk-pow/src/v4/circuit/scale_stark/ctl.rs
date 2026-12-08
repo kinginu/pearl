@@ -536,11 +536,11 @@ pub fn scale_lut_lookups<F: Field>(program: &ScaleProgram) -> Vec<LutLookup<F>> 
     let neg = -one;
     let live = Filter::from_column(Column::linear_combination_with_constant([(m.is_pad, neg)], one));
     let threshold_table = match program.device {
-        crate::v4::api::public_params::Device::H100 => LutTable::DownscaleThresholdH100,
-        crate::v4::api::public_params::Device::B200 => LutTable::DownscaleThreshold,
-        crate::v4::api::public_params::Device::Tensix => {
-            unimplemented!("{}", crate::v4::api::public_params::Device::TENSIX_STARK_PENDING)
+        // Tensix shares Hopper's noise constants, so its threshold rows are Hopper's.
+        crate::v4::api::public_params::Device::H100 | crate::v4::api::public_params::Device::Tensix => {
+            LutTable::DownscaleThresholdH100
         }
+        crate::v4::api::public_params::Device::B200 => LutTable::DownscaleThreshold,
     };
     lookups.push(LutLookup {
         table: threshold_table,

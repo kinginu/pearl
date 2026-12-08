@@ -89,7 +89,7 @@ fn shapes_match_the_documented_layout_and_the_consumer_arities() {
 
 #[test]
 fn committed_heights_match_the_device_inventory() {
-    for device in Device::ALL {
+    for device in [Device::H100, Device::B200, Device::Tensix] {
         let heights: Vec<usize> = lut_tables(device)
             .iter()
             .map(|&t| trace_padded_height(lut_live_rows(t)))

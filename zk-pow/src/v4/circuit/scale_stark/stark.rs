@@ -370,12 +370,14 @@ impl ScaleProgram {
         const _: () = {
             assert!(
                 JackpotPolicy::for_device(Device::H100).rms_min_a == 4.0
-                    && JackpotPolicy::for_device(Device::B200).rms_min_a == 4.0,
+                    && JackpotPolicy::for_device(Device::B200).rms_min_a == 4.0
+                    && JackpotPolicy::for_device(Device::Tensix).rms_min_a == 4.0,
                 "the circuit freezes rms_min_a = 4"
             );
             assert!(
                 JackpotPolicy::for_device(Device::H100).rms_min_b == 8.0
-                    && JackpotPolicy::for_device(Device::B200).rms_min_b == 8.0,
+                    && JackpotPolicy::for_device(Device::B200).rms_min_b == 8.0
+                    && JackpotPolicy::for_device(Device::Tensix).rms_min_b == 8.0,
                 "the circuit freezes rms_min_b = 8"
             );
         };

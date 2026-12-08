@@ -3634,11 +3634,10 @@ mod tests {
             );
             trace_rows_to_poly_values(rows)
         }
-        for device in [Device::H100, Device::B200] {
+        for device in [Device::H100, Device::B200, Device::Tensix] {
             let polys = match device {
-                Device::H100 => padded_polys(device, 96),
+                Device::H100 | Device::Tensix => padded_polys(device, 96),
                 Device::B200 => padded_polys(device, 1056),
-                Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
             };
             let m = &INPUT_QUANT_COL_MAP;
             let lookups = input_quant_lut_lookups::<F>(device);

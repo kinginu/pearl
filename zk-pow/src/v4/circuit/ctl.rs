@@ -52,6 +52,11 @@ use super::matmul_h100::columns::NUM_MATMUL_H100_KNOWN_COLUMNS;
 use super::matmul_h100::ctl::{ctl_cell_results_looked_matmul, ctl_operand_codes_looking_matmul, matmul_lut_lookups};
 use super::scale_stark::columns::NUM_SCALE_KNOWN_COLUMNS;
 use super::scale_stark::ctl::{ctl_looked_scale_group_tuple, scale_lut_lookups};
+use super::luts::tensix::tensix_lut_tables;
+use super::matmul_tensix::NUM_MATMUL_TENSIX_KNOWN_COLUMNS;
+use super::matmul_tensix::ctl::{
+    ctl_cell_results_looked_matmul_tensix, ctl_operand_codes_looking_matmul_tensix, matmul_tensix_lut_lookups,
+};
 use super::scale_stark::stark::ScaleProgram;
 use super::xor_fold_stark::columns::NUM_XOR_FOLD_KNOWN_COLUMNS;
 use super::xor_fold_stark::ctl::{ctl_cell_results_looking_xor_fold, ctl_lottery_words_looked_xor_fold, xor_fold_lut_lookups};
@@ -92,7 +97,7 @@ impl Table {
             Self::Matmul => match device {
                 Device::H100 => NUM_MATMUL_H100_KNOWN_COLUMNS,
                 Device::B200 => NUM_MATMUL_B200_KNOWN_COLUMNS,
-                Device::Tensix => panic!("{}", Device::TENSIX_STARK_PENDING),
+                Device::Tensix => NUM_MATMUL_TENSIX_KNOWN_COLUMNS,
             },
             Self::XorFold => NUM_XOR_FOLD_KNOWN_COLUMNS,
             Self::Coefficient => NUM_COEFFICIENT_KNOWN_COLUMNS,
@@ -112,12 +117,13 @@ pub const NUM_B200_LUT_TABLES: usize = 19;
 /// Total tables of the batch: the six main tables, then the device's LUTs.
 pub const NUM_H100_ALL_TABLES: usize = NUM_TABLES + NUM_H100_LUT_TABLES;
 pub const NUM_B200_ALL_TABLES: usize = NUM_TABLES + NUM_B200_LUT_TABLES;
+pub use super::luts::tensix::{NUM_TENSIX_ALL_TABLES, NUM_TENSIX_LUT_TABLES};
 
 pub const fn num_all_tables(device: Device) -> usize {
     match device {
         Device::H100 => NUM_H100_ALL_TABLES,
         Device::B200 => NUM_B200_ALL_TABLES,
-        Device::Tensix => panic!("{}", Device::TENSIX_STARK_PENDING),
+        Device::Tensix => NUM_TENSIX_ALL_TABLES,
     }
 }
 
@@ -126,7 +132,7 @@ const fn lut_for_device(device: Device, h100: LutTable, b200: LutTable) -> LutTa
     match device {
         Device::H100 => h100,
         Device::B200 => b200,
-        Device::Tensix => panic!("{}", Device::TENSIX_STARK_PENDING),
+        Device::Tensix => unreachable!(),
     }
 }
 
@@ -137,6 +143,9 @@ const fn lut_for_device(device: Device, h100: LutTable, b200: LutTable) -> LutTa
 /// its H100/B200 choice, making the distinct committed orders visible without duplicating
 /// two complete arrays.
 pub fn lut_tables(device: Device) -> Vec<LutTable> {
+    if matches!(device, Device::Tensix) {
+        return tensix_lut_tables();
+    }
     let mut tables = vec![
         LutTable::RneRnd,
         LutTable::Log16,
@@ -197,7 +206,7 @@ pub fn all_cross_table_lookups<F: Field>(device: Device, scale: &ScaleProgram) -
     let (operand_codes, cell_results) = match device {
         Device::H100 => (ctl_operand_codes_looking_matmul(), ctl_cell_results_looked_matmul()),
         Device::B200 => (ctl_operand_codes_looking_matmul_b200(), ctl_cell_results_looked_matmul_b200()),
-        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+        Device::Tensix => (ctl_operand_codes_looking_matmul_tensix(), ctl_cell_results_looked_matmul_tensix()),
     };
     let mut ctls = vec![
         CrossTableLookup::new(ctl_int8_bytes_looking_blake3(), ctl_int8_bytes_looked_input_quant()),
@@ -229,7 +238,7 @@ pub(crate) fn lut_inventories<F: Field>(device: Device, scale: &ScaleProgram) ->
     let matmul_luts = match device {
         Device::H100 => matmul_lut_lookups(),
         Device::B200 => matmul_b200_lut_lookups(),
-        Device::Tensix => unimplemented!("{}", Device::TENSIX_STARK_PENDING),
+        Device::Tensix => matmul_tensix_lut_lookups(),
     };
     [
         (Table::Blake3, blake3_lut_lookups()),
@@ -288,7 +297,7 @@ mod tests {
 
     #[test]
     fn all_ctls_assemble() {
-        for device in [Device::H100, Device::B200] {
+        for device in [Device::H100, Device::B200, Device::Tensix] {
             let scale = ScaleProgram::new_for_device(4, 4, 2048, 32, device);
             let ctls = all_cross_table_lookups::<F>(device, &scale);
             assert_eq!(ctls.len(), num_ctl_channels(device), "eight main channels + one per LUT");
