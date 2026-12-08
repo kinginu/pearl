@@ -32,7 +32,7 @@ type Row = [F; NUM_MATMUL_TENSIX_COLUMNS];
 // Reference: literal port of `tensix_replay.rs` (hardware-bit form), independent of `stark.rs`.
 // ==================================================================================================
 
-mod reference {
+pub(super) mod reference {
     #[derive(Clone, Copy)]
     pub struct Operand {
         pub sign: u32,
@@ -220,15 +220,15 @@ use reference::SplitMix64;
 // Fixtures
 // ==================================================================================================
 
-fn to_u64(x: F) -> u64 {
+pub(super) fn to_u64(x: F) -> u64 {
     x.to_canonical_u64()
 }
 
-fn test_lambdas(len: usize, seed: u64) -> Vec<u64> {
+pub(super) fn test_lambdas(len: usize, seed: u64) -> Vec<u64> {
     (0..len).map(|i| 12_928 + (i as u64).wrapping_mul(seed) % 41_280).collect()
 }
 
-fn codes(len: usize, seed: u64, generator: fn(u64) -> u8) -> Vec<u8> {
+pub(super) fn codes(len: usize, seed: u64, generator: fn(u64) -> u8) -> Vec<u8> {
     let mut rng = SplitMix64(seed);
     (0..len).map(|_| generator(rng.next())).collect()
 }
@@ -271,7 +271,7 @@ fn cell_words(program: &S, rows: &[Row]) -> Vec<u32> {
         .collect()
 }
 
-fn violations(program: &S, rows: &[Row], pis: &[F]) -> Vec<usize> {
+pub(super) fn violations(program: &S, rows: &[Row], pis: &[F]) -> Vec<usize> {
     let n = rows.len();
     (0..n)
         .filter(|&i| {
@@ -539,7 +539,7 @@ fn columns_of(rows: &[Row]) -> Vec<PolynomialValues<F>> {
 }
 
 /// Native mirror of every table the inventory reads.
-fn check_lookup(table: TensixLut, keys: &[u64], values: &[F]) -> Result<(), String> {
+pub(super) fn check_lookup(table: TensixLut, keys: &[u64], values: &[F]) -> Result<(), String> {
     let ensure = |ok: bool, msg: String| if ok { Ok(()) } else { Err(msg) };
     match table {
         TensixLut::Shared(LutTable::Range16) => ensure(keys[0] < 1 << 16, format!("RC16 key {}", keys[0])),
@@ -648,8 +648,8 @@ fn tampered_lookup_columns_are_caught() {
 // Census (exact lane anchor): trace vs the definition, computed independently.
 // ==================================================================================================
 
-#[test]
-fn census_matches_policy_definition() {
+/// One cell's census from the policy definition: `(E_CELL, grid of every product's lane, skips)`.
+pub(super) fn policy_census(ar: &[u8], bc: &[u8], la: &[u64], lb: &[u64]) -> (u64, Vec<u64>, u64) {
     let value = |code: u8| -> f64 {
         let (e, m) = (((code >> 3) & 0xF) as i32, (code & 7) as f64);
         let mag = if e == 0 {
@@ -659,6 +659,37 @@ fn census_matches_policy_definition() {
         };
         if code >> 7 == 1 { -mag } else { mag }
     };
+    let k = ar.len();
+    let binade = |u: usize| magnitude_exponent((value(ar[u]) * value(bc[u])).abs());
+    let partials = reference::cell_partials(ar, bc);
+    let m = (0..k)
+        .filter_map(binade)
+        .chain(
+            partials
+                .iter()
+                .filter_map(|&p| magnitude_exponent(f32::from_bits(p).abs() as f64)),
+        )
+        .max();
+    // M_L: largest exponent sum Ea + Eb over the lane's live products.
+    let exponent_sum = |u: usize| {
+        let (x, y) = (value(ar[u]).abs(), value(bc[u]).abs());
+        Some(magnitude_exponent(x)? + magnitude_exponent(y)?)
+    };
+    let mut count = 0u64;
+    let mut grids = Vec::with_capacity(k);
+    for u in 0..k {
+        let lane = u / LANE_WIDTH * LANE_WIDTH;
+        let m_l = (lane..lane + LANE_WIDTH).filter_map(exponent_sum).max();
+        let q = [m_l.map(|e| e - 10), m.map(|e| e - 18)].into_iter().flatten().max();
+        let grid = q.map_or(0, |q| (q + 157) as u64);
+        grids.push(grid);
+        count += skip(la[u], lb[u], grid) as u64;
+    }
+    (m.map_or(0, |e| (e + 139) as u64), grids, count)
+}
+
+#[test]
+fn census_matches_policy_definition() {
     for (program, a, b) in fixtures() {
         let (h, w, k) = (program.h, program.w, program.k);
         let la = test_lambdas(h * k, 0xA24BAED4963EE407);
@@ -666,39 +697,23 @@ fn census_matches_policy_definition() {
         let (rows, _) = program.generate_trace(&a, &b, &la, &lb);
         for cell in 0..h * w {
             let (r, c) = (cell / w, cell % w);
-            let (ar, bc) = (&a[r * k..(r + 1) * k], &b[c * k..(c + 1) * k]);
-            let binade = |u: usize| magnitude_exponent((value(ar[u]) * value(bc[u])).abs());
-            let partials = reference::cell_partials(ar, bc);
-            let m = (0..k)
-                .filter_map(binade)
-                .chain(
-                    partials
-                        .iter()
-                        .filter_map(|&p| magnitude_exponent(f32::from_bits(p).abs() as f64)),
-                )
-                .max();
-            // M_L: largest exponent sum Ea + Eb over the lane's live products.
-            let exponent_sum = |u: usize| {
-                let (x, y) = (value(ar[u]).abs(), value(bc[u]).abs());
-                Some(magnitude_exponent(x)? + magnitude_exponent(y)?)
-            };
-            let mut count = 0u64;
-            for u in 0..k {
-                let lane = u / LANE_WIDTH * LANE_WIDTH;
-                let m_l = (lane..lane + LANE_WIDTH).filter_map(exponent_sum).max();
-                let q = [m_l.map(|e| e - 10), m.map(|e| e - 18)].into_iter().flatten().max();
-                let grid = q.map_or(0, |q| (q + 157) as u64);
+            let (e_cell, grids, count) = policy_census(
+                &a[r * k..(r + 1) * k],
+                &b[c * k..(c + 1) * k],
+                &la[r * k..(r + 1) * k],
+                &lb[c * k..(c + 1) * k],
+            );
+            for (u, &grid) in grids.iter().enumerate() {
                 let row: &MatmulTensixColumnsView<F> = rows[cell * program.rows_per_cell() + u / GROUP_WIDTH].borrow();
                 assert_eq!(
                     to_u64(row.lanes[lane_of(u % GROUP_WIDTH)].grid),
                     grid,
                     "grid cell {cell} product {u}"
                 );
-                count += skip(la[r * k + u], lb[c * k + u], grid) as u64;
             }
             let first: &MatmulTensixColumnsView<F> = rows[cell * program.rows_per_cell()].borrow();
             let last: &MatmulTensixColumnsView<F> = rows[(cell + 1) * program.rows_per_cell() - 1].borrow();
-            assert_eq!(to_u64(first.e_cell), m.map_or(0, |e| (e + 139) as u64), "E_CELL cell {cell}");
+            assert_eq!(to_u64(first.e_cell), e_cell, "E_CELL cell {cell}");
             assert_eq!(to_u64(last.cell_skips), count, "skip count cell {cell}");
         }
     }

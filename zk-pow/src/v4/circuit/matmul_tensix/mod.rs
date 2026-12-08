@@ -7,6 +7,8 @@
 
 pub mod columns;
 pub mod ctl;
+#[cfg(test)]
+mod prove_tests;
 pub mod stark;
 #[cfg(test)]
 mod tests;
