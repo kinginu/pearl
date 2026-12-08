@@ -60,6 +60,8 @@ def _committed_tiles(device: Device) -> tuple[LotteryTileSpec, ...]:
         return (SMALL_TILE, DEFAULT_TILE)
     if device is Device.BLACKWELL:
         return (SMALL_TILE, TALL_TILE, DEFAULT_TILE)
+    if device is Device.TENSIX:
+        raise NotImplementedError("no lottery tile family is defined for Tensix")
     raise ValueError(f"no committed lottery tiles for {device!r}")
 
 

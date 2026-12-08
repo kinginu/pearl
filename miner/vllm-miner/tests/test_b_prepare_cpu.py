@@ -68,3 +68,14 @@ def test_native_rows_shape_peel_and_determinism(device, n, k):
     assert torch.equal(_bits(peel), _bits(peel_mt))
     expected_right = -(row_scales.beta_b.unsqueeze(1) * e2.to(torch.bfloat16))
     assert torch.equal(peel[:, bp.RANK :], expected_right)
+
+
+def test_tensix_has_no_cpu_b_arithmetic():
+    assert Device.TENSIX not in bp.ARITHMETIC
+    with pytest.raises(NotImplementedError, match="Tensix"):
+        bp.prepare_b_cpu(
+            torch.zeros(1, 8, dtype=torch.int8),
+            torch.zeros(1, 1, dtype=torch.bfloat16),
+            None,
+            device=Device.TENSIX,
+        )

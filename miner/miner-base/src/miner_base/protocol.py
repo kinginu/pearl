@@ -75,6 +75,7 @@ class Quant(enum.IntEnum):
 class Device(enum.IntEnum):
     HOPPER = 0
     BLACKWELL = 1
+    TENSIX = 4  # no CUDA capability maps here; see device_for_capability
 
 
 def device_for_capability(major: int, minor: int = 0) -> Device:

@@ -102,6 +102,8 @@ def prepare_b_cpu(
     row_scales: RowScales | None = None,
 ) -> tuple[CpuBContext, RowScales] | None:
     """Prepare ``job``'s B side (keyed by its parent) on the host CPU."""
+    if device is Device.TENSIX:
+        raise NotImplementedError("CPU B preparation has no Tensix arithmetic (10-bit lane window)")
     arithmetic = ARITHMETIC.get(device)
     if arithmetic is None:
         raise ValueError(f"CPU B preparation has no arithmetic for {device!r}")
