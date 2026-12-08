@@ -9,6 +9,8 @@ pub mod columns;
 pub mod ctl;
 pub mod stark;
 #[cfg(test)]
+mod review_tests;
+#[cfg(test)]
 mod tests;
 
 pub use columns::{MATMUL_TENSIX_COL_MAP, MatmulTensixColumnsView, NUM_MATMUL_TENSIX_COLUMNS, NUM_MATMUL_TENSIX_KNOWN_COLUMNS};
