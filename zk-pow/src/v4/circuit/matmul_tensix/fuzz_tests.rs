@@ -1692,7 +1692,7 @@ fn bound_hunters_quick() {
 #[test]
 #[ignore = "large size: k = 65536 constructions and long hill-climbs"]
 fn bound_hunters_large() {
-    let stats = run_bound_hunters(40_000, 65_536);
+    let stats = run_bound_hunters(4_000_000, 65_536);
     stats.report("bound hunters (large)");
     stats.assert_claimed_bounds();
 }
