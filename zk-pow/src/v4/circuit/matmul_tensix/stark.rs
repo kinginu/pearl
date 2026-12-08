@@ -432,7 +432,7 @@ fn signed<F: RichField>(v: i64) -> F {
 
 /// Fills the arithmetic columns of one row from its 32 code pairs and incoming accumulator;
 /// returns the row's output accumulator, the lane anchors and the max binade.
-fn fill_row_arithmetic<F: RichField>(
+pub(super) fn fill_row_arithmetic<F: RichField>(
     row: &mut MatmulTensixColumnsView<F>,
     codes_a: &[u8],
     codes_b: &[u8],
