@@ -529,6 +529,14 @@ pub(super) fn scale_common_lut_lookups<F: Field>(program: &ScaleProgram) -> Vec<
     lookups
 }
 
+// The threshold table is generated from H100's constants; Tensix may read it only while they agree.
+const _: () = {
+    use crate::v4::api::public_params::Device::{H100, Tensix};
+    assert!(Tensix.lg2_delta() == H100.lg2_delta());
+    assert!(Tensix.downscale_g().0.to_bits() == H100.downscale_g().0.to_bits());
+    assert!(Tensix.downscale_g().1.to_bits() == H100.downscale_g().1.to_bits());
+};
+
 pub fn scale_lut_lookups<F: Field>(program: &ScaleProgram) -> Vec<LutLookup<F>> {
     let mut lookups = scale_common_lut_lookups(program);
     let m = &SCALE_COL_MAP;
@@ -536,7 +544,7 @@ pub fn scale_lut_lookups<F: Field>(program: &ScaleProgram) -> Vec<LutLookup<F>> 
     let neg = -one;
     let live = Filter::from_column(Column::linear_combination_with_constant([(m.is_pad, neg)], one));
     let threshold_table = match program.device {
-        // Tensix shares Hopper's noise constants, so its threshold rows are Hopper's.
+        // Tensix shares Hopper's noise constants (asserted above), so its threshold rows are Hopper's.
         crate::v4::api::public_params::Device::H100 | crate::v4::api::public_params::Device::Tensix => {
             LutTable::DownscaleThresholdH100
         }
