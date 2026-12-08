@@ -19,10 +19,10 @@ use starky::stark::Stark;
 
 use super::columns::*;
 use super::ctl::matmul_tensix_lut_lookups;
+use super::prove_tests::{TensixLookupCounts, trace_counts};
 use super::stark::{
     Fp32Triple, LANE_EXPONENT_OFFSET, MatmulStarkTensix, TensixProduct, fill_row_arithmetic, lane_witness, step_witness,
 };
-use super::witness::TensixLookupCounts;
 use crate::v4::api::jackpot_policy::{JackpotPolicy, OperandStrip};
 use crate::v4::api::public_params::Device;
 use crate::v4::api::quantization::BuiltRows;
@@ -1049,7 +1049,7 @@ fn check_tile(
     }
 
     // (2) The AIR witness.
-    let witness = program.generate_witness(a, b, la, lb, true);
+    let witness = program.generate_witness(a, b, la, lb);
     let fill = &witness.fill;
     assert_eq!(fill.cell_words, tile, "{label}: AIR cell words");
     let skips: Vec<u64> = (0..h * w)
@@ -1118,7 +1118,7 @@ fn check_tile(
     stats.cells = h * w;
     stats.rows = program.num_rows();
     TileResult {
-        counts: witness.fill.lookups.clone().expect("counted"),
+        counts: trace_counts(&witness.columns),
         pis: witness.public_inputs.to_vec(),
         columns: witness.columns,
         stats,
@@ -1584,7 +1584,7 @@ pub(crate) fn run_bound_hunters(iterations: usize, big_k: usize) -> Stats {
         let (mut a, mut b) = (vec![0u8; 32], vec![0u8; 32]);
         a[0] = 0x01;
         b[0] = 0x01;
-        let witness = S::new(1, 1, 32).generate_witness(&a, &b, &[LAMBDA_MAX; 32], &[LAMBDA_MAX; 32], false);
+        let witness = S::new(1, 1, 32).generate_witness(&a, &b, &[LAMBDA_MAX; 32], &[LAMBDA_MAX; 32]);
         let grids = &witness.fill.census.lane_grids[0];
         let certificate = 2 * LAMBDA_MAX as i64 - 128 * *grids.iter().min().unwrap() as i64 - SKIP_THRESHOLD_OFFSET as i64;
         let row: Row = row_of(&witness.columns, 0);

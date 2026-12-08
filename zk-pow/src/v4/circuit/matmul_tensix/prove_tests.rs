@@ -176,19 +176,19 @@ fn witness_for(program: &S, a: &[u8], b: &[u8]) -> TensixWitness<F> {
 
 /// Multiplicity of every key the trace looks up, per committed table. Padding rows included.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct TensixLookupCounts {
+pub(super) struct TensixLookupCounts {
     /// TENSIXALIGN, indexed by the key `code_a + 2^8 code_b + 2^16 shift`.
-    tensix_align: Vec<u64>,
+    pub(super) tensix_align: Vec<u64>,
     /// TENSIXSHIFT, indexed by the key.
-    tensix_shift: Vec<u64>,
+    pub(super) tensix_shift: Vec<u64>,
     /// WIDTH32, indexed by the key (entry 0 is unused).
-    width32: Vec<u64>,
+    pub(super) width32: Vec<u64>,
     /// BYTES2, indexed by `key_0 + 2^8 key_1`.
-    bytes2: Vec<u64>,
+    pub(super) bytes2: Vec<u64>,
     /// RANGE16, indexed by the key.
-    range16: Vec<u64>,
+    pub(super) range16: Vec<u64>,
     /// Lookups whose key is outside its table; 0 for every trace this module generates.
-    out_of_domain: u64,
+    pub(super) out_of_domain: u64,
 }
 
 impl Default for TensixLookupCounts {
@@ -322,7 +322,7 @@ impl TensixLookupCounts {
 }
 
 /// The multiplicities of a column-major trace, row by row with [`TensixLookupCounts::count_row`].
-fn trace_counts(columns: &[Vec<F>]) -> TensixLookupCounts {
+pub(super) fn trace_counts(columns: &[Vec<F>]) -> TensixLookupCounts {
     let mut counts = TensixLookupCounts::default();
     let mut row = [F::ZERO; NUM_MATMUL_TENSIX_COLUMNS];
     for r in 0..columns[0].len() {
