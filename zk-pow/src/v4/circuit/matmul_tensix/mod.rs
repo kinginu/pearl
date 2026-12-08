@@ -9,6 +9,8 @@ pub mod ctl;
 #[cfg(test)]
 pub(crate) mod forgery;
 #[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
 mod prove_tests;
 #[cfg(test)]
 mod review_tests;

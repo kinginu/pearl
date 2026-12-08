@@ -14,6 +14,8 @@ pub mod proof_utils;
 pub mod public_params;
 pub mod quantization;
 #[cfg(test)]
+pub(crate) mod tensix_fuzz_tests;
+#[cfg(test)]
 mod tensix_tests;
 pub mod transcript;
 pub mod utils;
