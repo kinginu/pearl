@@ -1157,21 +1157,37 @@ pub(crate) fn run_tile_fuzz(tiles: usize, seed: u64, max_rows: usize, batch_rows
             })
             .collect();
 
-        // Batched lookup walk over the concatenated traces.
+        // Batched lookup walk over the concatenated traces. The multiset balance check runs on a
+        // leading sub-batch: its checker expands every multiplicity (capped at 2^24).
+        let ctl = batch_index.is_multiple_of(ctl_every);
         let mut counts = TensixLookupCounts::default();
         let mut stats = Stats::default();
         let mut columns: Vec<Vec<F>> = vec![Vec::with_capacity(rows); NUM_MATMUL_TENSIX_COLUMNS];
+        let mut ctl_part: Option<(Vec<Vec<F>>, TensixLookupCounts)> =
+            ctl.then(|| (vec![Vec::new(); NUM_MATMUL_TENSIX_COLUMNS], TensixLookupCounts::default()));
         let pis = results[0].pis.clone();
         for result in results {
             add_counts(&mut counts, &result.counts);
             stats.merge(&result.stats);
+            if let Some((part, part_counts)) = ctl_part.as_mut()
+                && (part[0].is_empty() || part[0].len() + result.columns[0].len() <= 1 << 15)
+            {
+                add_counts(part_counts, &result.counts);
+                for (dst, src) in part.iter_mut().zip(&result.columns) {
+                    dst.extend_from_slice(src);
+                }
+            }
             for (dst, src) in columns.iter_mut().zip(result.columns) {
                 dst.extend(src);
             }
         }
         let polys: Vec<PolynomialValues<F>> = columns.into_iter().map(PolynomialValues::new).collect();
         let name = format!("batch {batch_index} (tiles {}..{next})", next - ids.len());
-        check_lookups_against_tables(polys, &pis, &counts, batch_index.is_multiple_of(ctl_every), &name);
+        check_lookups_against_tables(polys, &pis, &counts, false, &name);
+        if let Some((part, part_counts)) = ctl_part {
+            let polys: Vec<PolynomialValues<F>> = part.into_iter().map(PolynomialValues::new).collect();
+            check_lookups_against_tables(polys, &pis, &part_counts, true, &format!("{name}, balance sub-batch"));
+        }
         total.merge(&stats);
         batch_index += 1;
         if batch_index.is_multiple_of(8) {
@@ -1205,7 +1221,7 @@ fn tile_fuzz_triple_agreement_quick() {
 #[test]
 #[ignore = "large size: about 20,000 tiles and 5 million cells"]
 fn tile_fuzz_triple_agreement_large() {
-    let stats = run_tile_fuzz(20_350, 0x7E45_F022_1000, 1 << 13, 1 << 19, 8);
+    let stats = run_tile_fuzz(20_350, 0x7E45_F022_1000, 1 << 12, 1 << 18, 4);
     stats.report("tile fuzz (large)");
     stats.assert_claimed_bounds();
     assert!(
