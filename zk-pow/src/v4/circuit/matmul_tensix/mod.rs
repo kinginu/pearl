@@ -7,6 +7,8 @@
 pub mod columns;
 pub mod ctl;
 #[cfg(test)]
+mod formal_extract;
+#[cfg(test)]
 pub(crate) mod forgery;
 #[cfg(test)]
 mod fuzz_tests;
