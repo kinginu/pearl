@@ -3,8 +3,9 @@
 //! `eval_matmul_tensix_constraints` is generic over its evaluator, so running it over a symbolic
 //! value type yields every constraint as a polynomial in the local columns, the next-row columns
 //! and the public inputs. The dump lists them in emission order with their row kind, followed by
-//! the lookup inventory of `ctl::matmul_tensix_lut_lookups` and the column names. The checked-in
-//! copy is `formal_extract/tensix_air.json`; the Lean definitions are generated from it.
+//! the lookup inventory of `ctl::matmul_tensix_lut_lookups`, the column names and the committed rows
+//! of the small lookup tables. The checked-in copy is `formal_extract/tensix_air.json`; the Lean
+//! definitions are generated from it.
 //!
 //! The extractor is cross-checked at random points against the prover's own evaluation
 //! (`eval_packed_generic` through a `ConstraintConsumer`) and against starky's `Column` and
@@ -31,6 +32,8 @@ use super::columns::{
 use super::ctl::matmul_tensix_lut_lookups;
 use super::stark::{MatmulStarkTensix, eval_matmul_tensix_constraints};
 use super::tests::reference::SplitMix64;
+use crate::v4::circuit::luts::LutTable;
+use crate::v4::circuit::luts::stark::lut_precommitted_values;
 use crate::v4::circuit::utils::evaluator::Evaluator;
 
 type F = GoldilocksField;
@@ -442,8 +445,27 @@ fn dump() -> String {
         });
         out.push_str(&format!("{line}{sep}\n"));
     }
+    out.push_str("],\n\"tables\": [\n");
+    out.push_str(&table_rows_json());
     out.push_str("]\n}\n");
     out
+}
+
+/// The committed rows of the small tables the mechanised gadgets read, `[key, values...]` per row,
+/// from the generator behind the setup commitment. RANGE16 is only confirmed to be the ramp.
+fn table_rows_json() -> String {
+    let ramp = lut_precommitted_values::<F>(LutTable::Range16);
+    assert_eq!(ramp.len(), 1);
+    assert!(ramp[0].iter().enumerate().all(|(i, &v)| v == F::from_canonical_usize(i)));
+    let mut lines = vec![json!({"table": "Range16", "ramp_rows": ramp[0].len()}).to_string()];
+    for table in [LutTable::TensixShift, LutTable::Width32] {
+        let columns = lut_precommitted_values::<F>(table);
+        let rows: Vec<Vec<String>> = (0..columns[0].len())
+            .map(|r| columns.iter().map(|c| c[r].to_canonical_u64().to_string()).collect())
+            .collect();
+        lines.push(json!({"table": format!("{table:?}"), "rows": rows}).to_string());
+    }
+    lines.join(",\n") + "\n"
 }
 
 // ==================================================================================================
