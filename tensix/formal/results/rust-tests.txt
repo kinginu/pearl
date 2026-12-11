@@ -1,0 +1,8 @@
+test v4::circuit::matmul_tensix::formal_extract::constraints_have_degree_at_most_three ... ok
+test v4::circuit::matmul_tensix::formal_extract::cross_check_catches_single_term_changes ... ok
+test v4::circuit::matmul_tensix::formal_extract::dump_agrees_with_the_prover_evaluation ... ok
+test v4::circuit::matmul_tensix::formal_extract::dump_is_the_checked_in_copy ... ok
+test v4::circuit::matmul_tensix::formal_extract::small_honest_trace ... small trace: 128 rows (8 live), 29828 constraint applications, skips [32, 32, 33, 35], 86 positive and 77 negative aligned products
+ok
+test v4::circuit::matmul_tensix::formal_extract::tensix_align_text_is_the_recorded_one ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 595 filtered out; finished in 1.89s

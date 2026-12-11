@@ -1,0 +1,609 @@
+diff --git a/TENSIX-ENABLEMENT.md b/TENSIX-ENABLEMENT.md
+new file mode 100644
+index 00000000..c818ebba
+--- /dev/null
++++ b/TENSIX-ENABLEMENT.md
+@@ -0,0 +1,133 @@
++# Tensix enablement (demonstration branch)
++
++Branch `tensix/enable`, based on `tensix-device`. It is a local demonstration for reviewers and
++is not part of the integration branch: it changes a consensus artefact (the pinned verifier
++cache). Whether any of it is proposed is the project owner's decision.
++
++On `tensix-device` a Tensix statement proves and verifies only against a verifier setup that the
++caller builds; the shipped cache has no Tensix entry and a published Tensix proof is rejected
++with "no cached fp8 verifier setup". On this branch the cache holds a third setup, and a wrapped
++Tensix proof is accepted by the entry point that already accepts H100 and B200 proofs: Go
++`zkpow.VerifyCertificate` -> FFI `verify_zk_proof_v4` -> `Fp8VerifierCache::verify_share` on the
++cache returned by `embedded_cache::load()` (`verify_block` is the same function with the header's
++own target).
++
++## What changes relative to `tensix-device`
++
++Rust (`zk-pow`):
++
++- `Device::ALL` is `[H100, B200, Tensix]`. `Device::IMPLEMENTED` is kept as an alias of it.
++  Everything gated on `ALL` follows: `build_cache`, `Fp8VerifierCache::contains_all_devices`,
++  `verify_plain_share` (Go and Python plain-share entry points), the Go FFI cache assertion.
++- `api/embedded_cache.rs`: the pinned digest is that of the three-device cache.
++- `bindings/go/src/v4/mine.rs`: the explicit device check before mining is removed; every
++  decodable device now has a setup.
++- Tests that depended on the device list:
++  - `tensix_tests::device_constants_follow_the_specification`: asserts Tensix is in `ALL`.
++  - `tensix_tests::plain_proof_verifies_only_under_the_committed_device` (the relabel loops) and
++    `proof_pipeline_tests::tensix_api_roundtrips_and_rejects_tampering`: "other devices" is now
++    H100 and B200 explicitly, since `ALL` contains Tensix itself.
++  - `tensix_fuzz_tests::run_relabel`: same reason.
++  - `cpu_b` tests `noise_dots_are_the_device_atoms` and
++    `rows_match_the_verifiers_noisy_quantization`: restricted to H100 and B200, the devices
++    with a CPU B-preparation arithmetic.
++  - `regenerate_go_fixture`: covers all three devices; `V4_FIXTURE_DEVICE=<suffix>` regenerates
++    one file and leaves the others untouched.
++  - `embedded_cache_verifies_the_committed_go_fixtures`: loads the Tensix fixture; the relabel
++    check now relabels each fixture as each other device and expects rejection (on
++    `tensix-device` it expected a cache miss for Tensix).
++  - `wrapped_devices_roundtrip_through_embedded_cache` (ignored): three devices, each proof
++    rejected under both other setups.
++- `matmul_tensix/fuzz_tests.rs` takes its lookup counts from `prove_tests`. This is unrelated to
++  enablement: `tensix-device` at 41281deb did not compile its library tests after the merge of
++  the fuzz tests with the review fixes.
++
++Go (`node/zkpow`):
++
++- `checkMineDevice` accepts `DeviceTensix`.
++- `TestVerifyCertificateV4` loads the Tensix fixture; `TestMineV4AndVerify` mines, proves and
++  verifies device 4; `TestVerifyCertificateV4RelabelledDevice` replaces the Tensix cache-miss
++  test and relabels every fixture as every other device.
++
++Python: `py-pearl-mining/tests/test_fp8_ancestry.py` includes the Tensix fixture and cache entry.
++`miner-base` still refuses to submit Tensix proofs (`_native_device`); that is unchanged.
++
++## Consensus artefacts that change
++
++| artefact | `tensix-device` | this branch |
++|---|---|---|
++| `v4_cache.bin` size | 2,624,474 bytes | 3,936,707 bytes |
++| cache digest pin (blake3, first 32 hex) | `1e5bcf193a93ca39f5959760205bbf4f` | `178dc6576ad78edc3d2c7623e1208de5` |
++| cache entries | devices 0, 1 | devices 0, 1, 4 |
++| `Device::ALL` | H100, B200 | H100, B200, Tensix |
++| Go fixtures | `fp8_zk_proof_{h100,b200}.bin` | plus `fp8_zk_proof_tensix.bin` (61,611 bytes) |
++| Go acceptance | device 4 rejected by `checkMineDevice` and by the cache | device 4 accepted |
++
++The cache is a bincode list of `(device byte, length, setup bytes)` sorted by device byte, after
++an 8-byte entry count. Entries are not interleaved and do not depend on the number of devices.
++The H100 and B200 entries of the new cache are byte-identical to those of the old one
++(1,312,224 bytes each); the new file is the old file with the count changed from 2 to 3 and the
++Tensix entry (1,312,224 bytes) appended. The committed H100 and B200 fixtures are unchanged
++and verify against the new cache. The cache rebuilds to the same bytes on repeated runs.
++
++Cache build: 17–22 s wall for three setups with six threads, 3.4 GB peak RSS.
++Tensix wrapper: stage 1 130,091 gates (limit 131,072), stage 2 7,537 gates (limit 8,192).
++
++## Measurements
++
++Same job for all three devices (`fixture_job`, 16x16 tile, k = 1024), release build,
++`RAYON_NUM_THREADS=6`, `nice 15`, via `bench_v4_prove` (one warm-up, three timed runs).
++The host was shared with other work (load average about 16 on 16 cores) during these runs, so
++the wall times carry large noise; the minimum is the more comparable figure.
++
++| device | wrapped proving, median (min–max) | verification, 1 thread | compact proof | peak RSS (setup + proving) | cache entry |
++|---|---|---|---|---|---|
++| H100 | 32.5 s (30.5–33.3) | 26.2 ms | 61,182 bytes | 11.3 GiB | 1,312,224 bytes |
++| B200 | 39.0 s (31.9–39.9) | 31.7 ms | 61,182 bytes | 10.7 GiB | 1,312,224 bytes |
++| Tensix | 43.4 s (38.9–46.9) | 42.8 ms | 61,182 bytes | 11.7 GiB | 1,312,224 bytes |
++
++Verification through the embedded cache on the committed fixtures (`bench_v4_verify`, one
++thread, median of nine; the H100 fixture is a different job), two runs:
++H100 25.7 / 30.0 ms, B200 25.9 / 29.8 ms, Tensix 29.8 / 30.2 ms. Within the noise of this host
++the three devices verify in the same time; the spread in the table above is load, not circuit.
++
++The compact proof limit is 62,000 bytes (`MaxZKProofSize`). The proving runs were taken before
++`tensix-device` was merged in again; the cache rebuilt after the merge is byte-identical, so the
++circuits measured are the ones on this branch.
++
++## Test results on this branch
++
++- `cargo test --release` in `zk-pow`: library 567 passed, 28 ignored; integration tests
++  1 + 12 + 18 + 1 passed; no failures.
++- `cargo test --release --features embedded_cache`: library 568 passed, 30 ignored; integration
++  tests 2 + 12 + 18 + 1 passed; no failures. This includes
++  `embedded_cache_verifies_the_committed_go_fixtures` for all three fixtures.
++- Ignored wrapped tests, run explicitly with `--features embedded_cache`:
++  `wrapped_devices_roundtrip_through_embedded_cache`, `tensix_wrapper_fits_the_recursion_budget`
++  and `bench_v4_verify` pass after the merge of `tensix-device`;
++  `wrapped_api_roundtrip_and_tamper_rejection` and `tensix_proof_rejects_under_another_device`
++  passed before that merge and were not rerun after it.
++- Go FFI crate (`zk-pow/bindings/go`, `cargo test --release`): 6 passed.
++- `go test -tags zkpow ./node/zkpow/` (Go 1.27.2, FFI library built with
++  `cargo build --release` in `zk-pow/bindings/go`): all 26 top-level tests pass, including
++  `TestVerifyCertificateV4/tensix`, `TestMineV4AndVerify/tensix` and the six relabel cases.
++- Python (`py-pearl-mining` wheel built with maturin from this branch): a Tensix plain proof
++  mined by the Rust CPU miner (the binding has no V4 mining function) passes
++  `verify_plain_proof_v4`; `Fp8Prover.setup(Device.Tensix).prove` produced a 61,182-byte proof in
++  27.8 s after a 6.5 s setup, 8.0 GiB peak RSS; `Fp8Verifier.from_bytes(<cache entry 4>)`
++  accepts it (6.8 ms, multi-threaded) and the H100 and B200 entries reject it. The Python test
++  suites were not run.
++
++## What a real activation would additionally need
++
++- An activation height (or other fork rule). On this branch device 4 is accepted from genesis
++  on every network; nothing gates it by height.
++- The final device number. `Tensix = 4` is the working value; it is committed in every
++  statement and is the cache key, so changing it changes the fixture and the cache.
++- A cache built and pinned by the release process, and Go/Python fixtures regenerated by it.
++- Miner support: `miner-base` refuses to submit Tensix proofs, `vllm-miner` has no Tensix tile
++  family or CPU B-preparation arithmetic, `pearl-gemm` has no Tensix kernel, and
++  `py-pearl-mining` has no V4 mining entry point.
++- A decision on the node's CPU miner default (`SolveBlock` uses H100).
++- Review of the consensus pins that `tensix-device` added for the Tensix LUT contents, column
++  layout and lookup inventory, which the cache digest now also covers.
+diff --git a/node/zkpow/device.go b/node/zkpow/device.go
+index b6cc1d45..81e4cb76 100644
+--- a/node/zkpow/device.go
++++ b/node/zkpow/device.go
+@@ -9,15 +9,13 @@ const (
+ 	DeviceTensix = 4
+ )
+ 
+-// checkMineDevice returns nil for devices the node can mine and verify today.
+-// Tensix is named but rejected until the verifier cache has a Tensix setup.
++// checkMineDevice returns nil for devices the node can mine and verify: those with
++// a setup in the embedded verifier cache.
+ func checkMineDevice(device int) error {
+ 	switch device {
+-	case DeviceH100, DeviceB200:
++	case DeviceH100, DeviceB200, DeviceTensix:
+ 		return nil
+-	case DeviceTensix:
+-		return fmt.Errorf("V4 device %d (Tensix) is not enabled on this node: no verifier setup", device)
+ 	default:
+-		return fmt.Errorf("unsupported V4 mining device %d (0 = H100, 1 = B200)", device)
++		return fmt.Errorf("unsupported V4 mining device %d (0 = H100, 1 = B200, 4 = Tensix)", device)
+ 	}
+ }
+diff --git a/node/zkpow/device_test.go b/node/zkpow/device_test.go
+index 2c6924aa..9ced9fc4 100644
+--- a/node/zkpow/device_test.go
++++ b/node/zkpow/device_test.go
+@@ -9,7 +9,7 @@ import (
+ func TestCheckMineDevice(t *testing.T) {
+ 	require.NoError(t, checkMineDevice(DeviceH100))
+ 	require.NoError(t, checkMineDevice(DeviceB200))
+-	require.ErrorContains(t, checkMineDevice(DeviceTensix), "Tensix) is not enabled")
++	require.NoError(t, checkMineDevice(DeviceTensix))
+ 	for _, device := range []int{-1, 2, 3, 5, 256} {
+ 		require.ErrorContains(t, checkMineDevice(device), "unsupported V4 mining device")
+ 	}
+diff --git a/node/zkpow/fp8_test.go b/node/zkpow/fp8_test.go
+index fed5e173..fc1bf7d7 100644
+--- a/node/zkpow/fp8_test.go
++++ b/node/zkpow/fp8_test.go
+@@ -71,7 +71,7 @@ func loadFP8FixtureForDevice(t *testing.T, device string) (*wire.BlockHeader, *w
+ }
+ 
+ func TestVerifyCertificateV4(t *testing.T) {
+-	for _, device := range []string{"h100", "b200"} {
++	for _, device := range []string{"h100", "b200", "tensix"} {
+ 		t.Run(device, func(t *testing.T) {
+ 			header, cert := loadFP8FixtureForDevice(t, device)
+ 			require.Len(t, cert.AncestorHeaders, 1, "the fixture proves at depth 2")
+@@ -81,21 +81,26 @@ func TestVerifyCertificateV4(t *testing.T) {
+ 	}
+ }
+ 
+-// TestVerifyCertificateV4RelabelledAsTensix rewrites each fixture's device byte to Tensix
+-// and rebinds the header: the node has no Tensix verifier setup and must reject it.
+-func TestVerifyCertificateV4RelabelledAsTensix(t *testing.T) {
++// TestVerifyCertificateV4RelabelledDevice rewrites each fixture's device byte to every
++// other device and rebinds the header: another device's setup must reject the proof.
++func TestVerifyCertificateV4RelabelledDevice(t *testing.T) {
+ 	// The device byte follows the ancestor header and pB's k (u32), r (u16) and Quant bytes.
+ 	const deviceByte = wire.MaxBlockHeaderPayload + 4 + 2 + 1
+-	for device, value := range map[string]byte{"h100": DeviceH100, "b200": DeviceB200} {
+-		t.Run(device, func(t *testing.T) {
+-			header, cert := loadFP8FixtureForDevice(t, device)
+-			require.Equal(t, value, cert.PublicData[deviceByte])
+-			cert.PublicData[deviceByte] = DeviceTensix
+-			header.ProofCommitment = cert.ProofCommitment()
+-			cert.Hash = header.BlockHash()
+-			require.ErrorContains(t, VerifyCertificate(header, cert),
+-				"no cached fp8 verifier setup for Tensix")
+-		})
++	devices := map[string]byte{"h100": DeviceH100, "b200": DeviceB200, "tensix": DeviceTensix}
++	for device, value := range devices {
++		for other, otherValue := range devices {
++			if other == device {
++				continue
++			}
++			t.Run(device+"_as_"+other, func(t *testing.T) {
++				header, cert := loadFP8FixtureForDevice(t, device)
++				require.Equal(t, value, cert.PublicData[deviceByte])
++				cert.PublicData[deviceByte] = otherValue
++				header.ProofCommitment = cert.ProofCommitment()
++				cert.Hash = header.BlockHash()
++				require.Error(t, VerifyCertificate(header, cert))
++			})
++		}
+ 	}
+ }
+ 
+diff --git a/node/zkpow/miner_v4.go b/node/zkpow/miner_v4.go
+index 3b3a7563..403d8f47 100644
+--- a/node/zkpow/miner_v4.go
++++ b/node/zkpow/miner_v4.go
+@@ -18,7 +18,7 @@ import (
+ 
+ // MineV4 mines and ZK-proves a small dense V4 job entirely on CPU, using parent
+ // as its ancestor. It retries random input commitments at header.Bits until one
+-// wins. Device selects the emulated device: 0 = H100, 1 = B200 (see checkMineDevice).
++// wins. Device selects the emulated device: 0 = H100, 1 = B200, 4 = Tensix (see checkMineDevice).
+ // Use easy targets for regtest and integration tests: this blocking search
+ // has no cancellation or attempt limit, and rebuilds prover setup on every call.
+ // On success it sets header.ProofCommitment and returns the sealed certificate.
+diff --git a/node/zkpow/miner_v4_test.go b/node/zkpow/miner_v4_test.go
+index 1c360caa..0cf2806e 100644
+--- a/node/zkpow/miner_v4_test.go
++++ b/node/zkpow/miner_v4_test.go
+@@ -12,7 +12,7 @@ import (
+ )
+ 
+ func TestMineV4AndVerify(t *testing.T) {
+-	for name, device := range map[string]int{"h100": 0, "b200": 1} {
++	for name, device := range map[string]int{"h100": DeviceH100, "b200": DeviceB200, "tensix": DeviceTensix} {
+ 		t.Run(name, func(t *testing.T) {
+ 			parent := &wire.BlockHeader{Bits: 0x207fffff, Timestamp: time.Unix(1, 0)}
+ 			header := &wire.BlockHeader{PrevBlock: parent.BlockHash(), Bits: 0x207fffff, Timestamp: time.Unix(2, 0)}
+@@ -47,8 +47,6 @@ func TestMineV4RejectsInvalidInput(t *testing.T) {
+ 	header.PrevBlock = parent.BlockHash()
+ 	_, err = MineV4(header, parent, 256)
+ 	require.ErrorContains(t, err, "unsupported V4 mining device")
+-	_, err = MineV4(header, parent, DeviceTensix)
+-	require.ErrorContains(t, err, "Tensix) is not enabled")
+ 	header.Bits = 0
+ 	_, err = MineV4(header, parent, 1)
+ 	require.ErrorContains(t, err, "target is zero")
+diff --git a/py-pearl-mining/tests/test_fp8_ancestry.py b/py-pearl-mining/tests/test_fp8_ancestry.py
+index 2ac150ff..0e8cba6c 100644
+--- a/py-pearl-mining/tests/test_fp8_ancestry.py
++++ b/py-pearl-mining/tests/test_fp8_ancestry.py
+@@ -27,7 +27,7 @@ def verifiers():
+     return result
+ 
+ 
+-@pytest.fixture(scope="module", params=[(0, "h100"), (1, "b200")], ids=["h100", "b200"])
++@pytest.fixture(scope="module", params=[(0, "h100"), (1, "b200"), (4, "tensix")], ids=["h100", "b200", "tensix"])
+ def zk_case(request, verifiers):
+     device, name = request.param
+     raw = (_ROOT / f"node/zkpow/testdata/fp8_zk_proof_{name}.bin").read_bytes()
+diff --git a/zk-pow/bindings/go/src/v4/mine.rs b/zk-pow/bindings/go/src/v4/mine.rs
+index a830f5fe..c5bb7ab0 100644
+--- a/zk-pow/bindings/go/src/v4/mine.rs
++++ b/zk-pow/bindings/go/src/v4/mine.rs
+@@ -48,10 +48,6 @@ pub unsafe extern "C" fn mine_v4(
+     }
+     let result = catch_panic(|| -> Result<()> {
+         let device = Device::try_from(device)?;
+-        ensure!(
+-            Device::ALL.contains(&device),
+-            "{device:?} has no setup in the shipped verifier cache"
+-        );
+         // SAFETY: the caller supplies headers of the documented fixed wire sizes.
+         let header =
+             IncompleteBlockHeader::from_bytes(slice::from_raw_parts(block_header, IncompleteBlockHeader::SERIALIZED_SIZE))?;
+diff --git a/zk-pow/bindings/go/src/v4/mod.rs b/zk-pow/bindings/go/src/v4/mod.rs
+index f20e637a..b388d22f 100644
+--- a/zk-pow/bindings/go/src/v4/mod.rs
++++ b/zk-pow/bindings/go/src/v4/mod.rs
+@@ -28,7 +28,7 @@ lazy_static::lazy_static! {
+             .expect("fp8 verifier cache is missing or corrupt; cannot verify fp8 proofs");
+         assert!(
+             cache.contains_all_devices(),
+-            "fp8 verifier cache must contain exactly the H100 and B200 setups"
++            "fp8 verifier cache must contain exactly one setup per device"
+         );
+         cache
+     };
+diff --git a/zk-pow/src/bin/build_cache.rs b/zk-pow/src/bin/build_cache.rs
+index 2d577984..81565a13 100644
+--- a/zk-pow/src/bin/build_cache.rs
++++ b/zk-pow/src/bin/build_cache.rs
+@@ -100,7 +100,7 @@ fn build_fp8_cache() -> Result<Vec<u8>> {
+ 
+     ensure!(
+         cache.contains_all_devices(),
+-        "fp8 verifier cache must contain exactly the H100 and B200 setups"
++        "fp8 verifier cache must contain exactly one setup per device"
+     );
+     cache.to_bytes()
+ }
+diff --git a/zk-pow/src/v4/api/cpu_b.rs b/zk-pow/src/v4/api/cpu_b.rs
+index 955cd10a..d3f68905 100644
+--- a/zk-pow/src/v4/api/cpu_b.rs
++++ b/zk-pow/src/v4/api/cpu_b.rs
+@@ -1002,6 +1002,9 @@ mod tests {
+         b: [0x11; 32],
+     };
+ 
++    /// Devices with a CPU B-preparation arithmetic.
++    const CPU_B_DEVICES: [Device; 2] = [Device::H100, Device::B200];
++
+     /// The arithmetic each device commits to (the miner's per-device constants).
+     fn arithmetic(device: Device) -> DeviceArithmetic {
+         match device {
+@@ -1084,7 +1087,7 @@ mod tests {
+         for (e, f) in &cases {
+             let e_terms: Vec<E4m3Term> = e.iter().map(|&b| e4m3_term(b)).collect();
+             let f_terms: Vec<E4m3Term> = f.iter().map(|&b| e4m3_term(b)).collect();
+-            for device in Device::ALL {
++            for device in CPU_B_DEVICES {
+                 let expected = device.matmul_fp8(e, f, None, m, n, RANK).unwrap();
+                 let width = i32::from(arithmetic(device).window_bits);
+                 for (cell, &expected) in expected.iter().enumerate() {
+@@ -1116,7 +1119,7 @@ mod tests {
+             let noise = job_noise(n, k);
+             let (f_a, f_b) = (transposed(&noise.a.f), transposed(&noise.b.f));
+             let norms = exact_norms(&codes, &scales, n, k, BLOCK_SIZE).unwrap();
+-            for device in Device::ALL {
++            for device in CPU_B_DEVICES {
+                 let operand = OperandNoise {
+                     e: noise.b.e.clone(),
+                     f: noise.b.f.clone(),
+diff --git a/zk-pow/src/v4/api/embedded_cache.rs b/zk-pow/src/v4/api/embedded_cache.rs
+index 6164cce5..5aafe8e4 100644
+--- a/zk-pow/src/v4/api/embedded_cache.rs
++++ b/zk-pow/src/v4/api/embedded_cache.rs
+@@ -22,7 +22,7 @@ const CACHE_DATA: &[u8] = &[];
+ pub fn load() -> Result<Fp8VerifierCache> {
+     assert_eq!(
+         &blake3::hash(CACHE_DATA).to_hex().as_str()[..32],
+-        "1e5bcf193a93ca39f5959760205bbf4f",
++        "178dc6576ad78edc3d2c7623e1208de5",
+         "V4 verifier cache digest mismatch; regenerate the cache and review the pinned digest"
+     );
+     Fp8VerifierCache::from_bytes(CACHE_DATA)
+diff --git a/zk-pow/src/v4/api/public_params.rs b/zk-pow/src/v4/api/public_params.rs
+index 166cfed2..40d64e63 100644
+--- a/zk-pow/src/v4/api/public_params.rs
++++ b/zk-pow/src/v4/api/public_params.rs
+@@ -153,19 +153,18 @@ impl TryFrom<u8> for Quant {
+ pub enum Device {
+     H100 = 0,
+     B200 = 1,
+-    /// Tenstorrent Blackhole Tensix matrix unit. Verified in plaintext and by the STARK;
+-    /// accepted by nodes and pools only once it is in [`Self::ALL`].
++    /// Tenstorrent Blackhole Tensix matrix unit.
+     Tensix = 4,
+ }
+ 
+ impl Device {
+     /// Devices with a pinned setup in the shipped verifier cache: the only devices whose
+     /// blocks and shares are accepted.
+-    pub const ALL: [Self; 2] = [Self::H100, Self::B200];
++    pub const ALL: [Self; 3] = [Self::H100, Self::B200, Self::Tensix];
+ 
+-    /// Every device the library implements, plaintext and STARK; a superset of [`Self::ALL`].
+-    /// A device outside `ALL` verifies only against a setup the caller builds.
+-    pub const IMPLEMENTED: [Self; 3] = [Self::H100, Self::B200, Self::Tensix];
++    /// Every device the library implements, plaintext and STARK; equal to [`Self::ALL`]
++    /// on this branch.
++    pub const IMPLEMENTED: [Self; 3] = Self::ALL;
+ 
+     /// Base-two logarithm of the protocol noise-to-signal ratio used by
+     /// quantization, jackpot-policy thresholds, and their matching AIR
+diff --git a/zk-pow/src/v4/api/tensix_fuzz_tests.rs b/zk-pow/src/v4/api/tensix_fuzz_tests.rs
+index ae47bfb9..04266a96 100644
+--- a/zk-pow/src/v4/api/tensix_fuzz_tests.rs
++++ b/zk-pow/src/v4/api/tensix_fuzz_tests.rs
+@@ -593,7 +593,7 @@ fn run_relabel(per_device: &[(Device, usize)], grind_bits: u32, seed: u64) -> Re
+             let (_, header, plain, attempts) = mine_original(device, job_seed, grind_bits);
+             let ticket = plaintext_ticket(&header, &plain).expect("the original is admissible");
+             let others: Vec<Device> = if device == Device::Tensix {
+-                Device::ALL.to_vec()
++                vec![Device::H100, Device::B200]
+             } else {
+                 vec![Device::Tensix]
+             };
+diff --git a/zk-pow/src/v4/api/tensix_tests.rs b/zk-pow/src/v4/api/tensix_tests.rs
+index 7df60a26..b101dd2b 100644
+--- a/zk-pow/src/v4/api/tensix_tests.rs
++++ b/zk-pow/src/v4/api/tensix_tests.rs
+@@ -338,12 +338,12 @@ fn device_constants_follow_the_specification() {
+     assert_eq!(tensix.liveness_code_shift(), h100.liveness_code_shift());
+     assert_eq!(tensix.sigma_encoding_offset(), h100.sigma_encoding_offset());
+     assert_eq!(tensix.downscale_g(), h100.downscale_g());
+-    assert!(Device::ALL.into_iter().all(|device| Device::IMPLEMENTED.contains(&device)));
+-    assert!(Device::IMPLEMENTED.contains(&tensix) && !Device::ALL.contains(&tensix));
++    assert_eq!(Device::ALL, Device::IMPLEMENTED);
++    assert!(Device::ALL.contains(&tensix));
+ }
+ 
+-/// A Tensix statement derives a STARK job, but the verifier cache has no Tensix setup and
+-/// never compiles one: a published Tensix statement is decoded and checked, then rejected at
++/// A Tensix statement derives a STARK job, and a cache without a Tensix setup never
++/// compiles one: a published Tensix statement is decoded and checked, then rejected at
+ /// the setup lookup, before any proof bytes are read.
+ #[test]
+ fn tensix_derives_a_stark_statement_and_rejects_without_a_cached_setup() {
+@@ -655,7 +655,8 @@ fn plain_proof_verifies_only_under_the_committed_device() {
+     assert_eq!(restored.job.common.device, Device::Tensix);
+     verify_plain_proof(&header, &restored, None).unwrap();
+ 
+-    for device in Device::ALL {
++    let others = [Device::H100, Device::B200];
++    for device in others {
+         let mut switched = proof.clone();
+         switched.job.common.device = device;
+         assert!(
+@@ -664,7 +665,7 @@ fn plain_proof_verifies_only_under_the_committed_device() {
+         );
+     }
+     // And the converse: a proof mined for another profile does not verify as Tensix.
+-    for device in Device::ALL {
++    for device in others {
+         let mut proof = mine_with_rng(&header, &parent, device, &mut rng).unwrap();
+         verify_plain_proof(&header, &proof, None).unwrap();
+         proof.job.common.device = Device::Tensix;
+diff --git a/zk-pow/src/v4/api/zk/tests/proof_pipeline_tests.rs b/zk-pow/src/v4/api/zk/tests/proof_pipeline_tests.rs
+index 7295ae60..c0654763 100644
+--- a/zk-pow/src/v4/api/zk/tests/proof_pipeline_tests.rs
++++ b/zk-pow/src/v4/api/zk/tests/proof_pipeline_tests.rs
+@@ -130,8 +130,8 @@ fn tensix_api_roundtrips_and_rejects_tampering() {
+         tampered.0.proof.openings[0].local_values[0] += F::ONE.into();
+         assert!(verify_fp8_block(&public, &header, &tampered, &setup, None).is_err());
+ 
+-        // The statement relabelled to a cached device no longer matches the proof.
+-        for device in Device::ALL {
++        // The statement relabelled to another device no longer matches the proof.
++        for device in [Device::H100, Device::B200] {
+             let mut relabeled = public.clone();
+             relabeled.set_device_for_test(device);
+             assert!(
+@@ -144,7 +144,7 @@ fn tensix_api_roundtrips_and_rejects_tampering() {
+ 
+ /// A wrapped proof is bound to its device's setup: a Tensix proof fails under the Hopper
+ /// setup and a Hopper proof under the Tensix one, and a cache without a Tensix entry
+-/// rejects a Tensix statement without compiling anything.
++/// (not the shipped one) rejects a Tensix statement without compiling anything.
+ #[test]
+ #[ignore = "exceeds the safe memory budget of an 8 GiB CI runner; run explicitly on a larger machine"]
+ fn tensix_proof_rejects_under_another_device() {
+@@ -197,14 +197,21 @@ fn tensix_proof_rejects_under_another_device() {
+ 
+ /// Writes `σ̂(76) ‖ u32le public_data_len ‖ public_data ‖ u8 chain_len ‖ chain(108 each,
+ /// parent first) ‖ proof_data` per device; σ_d itself rides inside `public_data`.
++/// `V4_FIXTURE_DEVICE` (a fixture suffix) regenerates that device's file alone.
+ pub(super) fn regenerate_go_fixture() {
+-    let mut prover = Fp8Prover::setup(Device::H100).expect("fp8 setup");
++    let only = std::env::var("V4_FIXTURE_DEVICE").ok();
++    let devices: Vec<Device> = Device::ALL
++        .into_iter()
++        .filter(|&device| only.as_deref().is_none_or(|suffix| suffix == go_fixture_suffix(device)))
++        .collect();
++    assert!(!devices.is_empty(), "V4_FIXTURE_DEVICE names no device");
++    let mut prover = Fp8Prover::setup(devices[0]).expect("fp8 setup");
+     let mut fixtures = Vec::new();
+-    for (device, suffix) in [(Device::H100, "h100"), (Device::B200, "b200")] {
++    for &device in &devices {
++        let suffix = go_fixture_suffix(device);
+         let (header, mut plain) = match device {
+             Device::H100 => fixture_job_k32(),
+-            Device::B200 => fixture_job(),
+-            Device::Tensix => unreachable!("the Go fixtures cover the cached devices only"),
++            Device::B200 | Device::Tensix => fixture_job(),
+         };
+         plain.job.common.device = device;
+         let (public_data, proof_data) = prover.prove(&header, &plain).expect("wrapped proving must succeed");
+@@ -224,7 +231,11 @@ pub(super) fn regenerate_go_fixture() {
+             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../node/zkpow/testdata/fp8_zk_proof_{suffix}.bin"));
+         fixtures.push((device, path, fixture));
+     }
+-    assert_eq!(prover.setups.len(), 2, "one prover must retain both device setups");
++    assert_eq!(
++        prover.setups.len(),
++        devices.len(),
++        "one prover must retain every device setup"
++    );
+ 
+     for (device, path, fixture) in fixtures {
+         std::fs::write(&path, fixture).expect("write Go fp8 fixture");
+@@ -232,13 +243,18 @@ pub(super) fn regenerate_go_fixture() {
+     }
+ }
+ 
+-#[cfg(feature = "embedded_cache")]
+-fn go_fixture(device: Device) -> (IncompleteBlockHeader, Vec<BlockHeader>, Vec<u8>, Vec<u8>) {
+-    let suffix = match device {
++/// File-name suffix of a device's committed Go fixture.
++fn go_fixture_suffix(device: Device) -> &'static str {
++    match device {
+         Device::H100 => "h100",
+         Device::B200 => "b200",
+-        Device::Tensix => unreachable!("the Go fixtures cover the cached devices only"),
+-    };
++        Device::Tensix => "tensix",
++    }
++}
++
++#[cfg(feature = "embedded_cache")]
++fn go_fixture(device: Device) -> (IncompleteBlockHeader, Vec<BlockHeader>, Vec<u8>, Vec<u8>) {
++    let suffix = go_fixture_suffix(device);
+     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../node/zkpow/testdata/fp8_zk_proof_{suffix}.bin"));
+     let data = std::fs::read(path).expect("read committed Go fixture");
+     let (header, rest) = data.split_at(IncompleteBlockHeader::SERIALIZED_SIZE);
+@@ -267,19 +283,16 @@ fn embedded_cache_verifies_the_committed_go_fixtures() {
+             .verify_block(&header, &chain, &public_data, &proof_data)
+             .unwrap_or_else(|e| panic!("{device:?} fixture must verify: {e:#}"));
+ 
+-        // The same certificate relabelled as Tensix: the device byte follows the ancestor
+-        // header and pB's `k` (u32), `r` (u16) and `Quant` bytes.
++        // The same certificate relabelled as another device: the device byte follows the
++        // ancestor header and pB's `k` (u32), `r` (u16) and `Quant` bytes.
+         let device_byte = BlockHeader::SERIALIZED_SIZE + 4 + 2 + 1;
+         assert_eq!(public_data[device_byte], device as u8);
+-        let mut relabelled = public_data.clone();
+-        relabelled[device_byte] = Device::Tensix as u8;
+-        let error = cache
+-            .verify_block(&header, &chain, &relabelled, &proof_data)
+-            .expect_err("a Tensix statement must not verify");
+-        if !Device::ALL.contains(&Device::Tensix) {
++        for other in Device::ALL.into_iter().filter(|&other| other != device) {
++            let mut relabelled = public_data.clone();
++            relabelled[device_byte] = other as u8;
+             assert!(
+-                error.to_string().contains("no cached fp8 verifier setup for Tensix"),
+-                "{error:#}"
++                cache.verify_block(&header, &chain, &relabelled, &proof_data).is_err(),
++                "the {device:?} fixture verified as {other:?}"
+             );
+         }
+     }
+@@ -402,11 +415,11 @@ fn wrapped_devices_roundtrip_through_embedded_cache() {
+     let cache = embedded_cache::load().expect("embedded cache must decode");
+     assert!(
+         cache.contains_all_devices(),
+-        "the embedded cache must contain exactly both device setups"
++        "the embedded cache must contain exactly one setup per device"
+     );
+ 
+     let mut prover = Fp8Prover::setup(Device::H100).expect("device prover setup");
+-    for device in [Device::H100, Device::B200] {
++    for device in Device::ALL {
+         let (header, mut plain) = fixture_job();
+         plain.job.common.device = device;
+         let (public_data, proof_data) = prover.prove(&header, &plain).expect("wrapped proving must succeed");
+@@ -417,20 +430,22 @@ fn wrapped_devices_roundtrip_through_embedded_cache() {
+             .verify_block(&header, chain, &public_data, &proof_data)
+             .expect("embedded device setup must verify the wrapped proof");
+ 
+-        let mut relabeled = statement.clone();
+-        relabeled.set_device_for_test(match device {
+-            Device::H100 => Device::B200,
+-            Device::B200 => Device::H100,
+-            Device::Tensix => unreachable!("the embedded cache holds the cached devices only"),
+-        });
+-        assert!(
+-            cache
+-                .verify_block(&header, chain, &relabeled.to_bytes(), &proof_data)
+-                .is_err(),
+-            "a proof must not verify through the other device's setup"
+-        );
++        for other in Device::ALL.into_iter().filter(|&other| other != device) {
++            let mut relabeled = statement.clone();
++            relabeled.set_device_for_test(other);
++            assert!(
++                cache
++                    .verify_block(&header, chain, &relabeled.to_bytes(), &proof_data)
++                    .is_err(),
++                "a {device:?} proof must not verify through the {other:?} setup"
++            );
++        }
+     }
+-    assert_eq!(prover.setups.len(), 2, "one prover must retain both device setups");
++    assert_eq!(
++        prover.setups.len(),
++        Device::ALL.len(),
++        "one prover must retain every device setup"
++    );
+ }
+ 
+ /// The wrapped (published) round trip and rejection surface.

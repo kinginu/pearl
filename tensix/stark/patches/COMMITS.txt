@@ -1,0 +1,36 @@
+eb33a7b7 zk-pow: adapt the Tensix fuzz tests to the test-only lookup counter
+7acae58d zk-pow: Tensix fuzz tests run in debug builds and are clippy-clean
+0e784fe0 zk-pow: longer hill-climbs in the large Tensix bound hunters
+95f3d8c9 zk-pow: pin the Tensix setup inputs that no cache digest covers yet
+d15d6f7c zk-pow, miner: keep test-only Tensix code out of the library; behaviour names
+9b861397 zk-pow: Tensix tile fuzz balances lookups on a bounded sub-batch
+3050d169 zk-pow: randomised Tensix differential tests and bound hunters
+537dc80a zk-pow: make the Tensix docs agree with the code; name the device lists
+5ddce48f zk-pow: assert at compile time that Tensix may read Hopper's threshold table
+ba165172 zk-pow, node: a committed certificate relabelled as Tensix is rejected
+d9ff9ae9 zk-pow: enforce the wrapper row budgets in release builds
+5746c4e1 zk-pow: plain share validation rejects devices without a shipped setup
+d886ca94 zk-pow: Scale's dead limit reads the policy of its own device
+0976aafa zk-pow: assert that no LUT lookup is dropped by the channel assembly
+c7491aff zk-pow: Tensix cross-row and cross-table regression tests from the third review
+ec0a4210 zk-pow: Tensix arm in the embedded-cache Go fixture loader
+d62e805b zk-pow: rustfmt; bench_v4_prove accepts the Tensix device
+069bf4d3 zk-pow: Tensix review tests clippy-clean
+05d91825 zk-pow: Tensix statements derive STARK jobs; API round trip on a local setup
+b42b33c8 zk-pow: Tensix matmul backend in the batch driver and the recursive wrapper
+32926f9c zk-pow: Tensix matmul comments corrected after review
+57ecc990 zk-pow: Tensix shift cap asserted against the lane-term bound
+6e66d3d3 zk-pow: Tensix matmul adversarial regression tests
+5f86cdb6 zk-pow: Tensix CTL balance tests and AIR-vs-plaintext cross-checks
+561accdd zk-pow: Tensix arms in the CTL assembly and the Scale threshold selection
+585b8269 Tensix = 4: Go device constant with explicit rejection, Python Device/constants with NotImplementedError for missing arithmetic
+3fd196a1 zk-pow: Tensix prove tests: proof sizing, operand families and trace-only mode
+e1ea0448 zk-pow: Tensix policy differential fixture and end-to-end plain proof
+bc200cc4 zk-pow: test the Tensix replay against the model vectors
+fb40440a zk-pow: reject Tensix statements before any STARK code
+2144cb5d zk-pow: Tensix device on the plaintext side of the V4 verifier
+7284dbde zk-pow: Tensix matmul standalone proof, differential and tamper tests
+d6058e2c zk-pow: Tensix matmul direct column fill with census and lookup counts
+e43bccf4 zk-pow: Tensix skeleton reads the committed lookup tables
+ab64b39f zk-pow: TensixAlign and TensixShift lookup tables
+a4544d5a zk-pow: Tensix matmul AIR skeleton behind the tensix_skeleton feature

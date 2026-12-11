@@ -1,0 +1,42 @@
+session 4 device tensix start 2026-12-08T20:50:14Z
+loadavg-before: 10.41 9.32 9.44 4/2816 1116743
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running unittests src/lib.rs ($CARGO_TARGET_DIR/release/deps/zk_pow-9ccd30a6b17f04e4)
+
+running 1 test
+test v4::api::zk::tests::proof_pipeline_tests::bench_v4_prove ... Tensix iteration 0: 22.869 s, 61182 proof bytes
+Tensix iteration 1: 23.209 s, 61182 proof bytes
+Tensix iteration 2: 23.424 s, 61182 proof bytes
+Tensix iteration 3: 22.975 s, 61182 proof bytes
+Tensix iteration 4: 23.132 s, 61182 proof bytes
+Tensix iteration 5: 23.946 s, 61182 proof bytes
+Tensix: single-thread verification median 29.47 ms
+Tensix: proving median 23.209 s (min 22.975, max 23.946)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 594 filtered out; finished in 145.85s
+
+	Command being timed: "cargo test --release --lib bench_v4_prove -- --ignored --nocapture --test-threads=1"
+	User time (seconds): 1075.65
+	System time (seconds): 16.63
+	Percent of CPU this job got: 746%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 2:26.27
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 12308528
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 10235372
+	Voluntary context switches: 1652863
+	Involuntary context switches: 22394
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 24
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+session 4 end 2026-12-08T20:52:41Z exit 0

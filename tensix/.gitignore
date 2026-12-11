@@ -1,0 +1,7 @@
+!*.log
+__pycache__/
+.pytest_cache/
+probe/build/
+probe/work/
+probe/generated/
+probe/.jitcache_*/

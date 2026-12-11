@@ -1,0 +1,38 @@
+generated files: match the dump (sha256 0ae96b63ee841b5551647fca352fcfec59c257f72dac9d3971d20930c2a04da3) and the trace (sha256 9eeb88162702965b3b78d08169ed5c7b073ece4bb5be9ebb670509e6bd734526)
+OK: 36 .lean files contain no sorry, native_decide, axiom declaration, implemented_by or unsafe, except the allow-listed unsafe evalExpr of TraceSmallFast.lean
+info: TensixFormal/Audit.lean:11:0: 'TensixFormal.matmul_tensix_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:12:0: 'TensixFormal.matmul_tensix_value_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:13:0: 'TensixFormal.census_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:15:0: 'TensixFormal.schedule_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:16:0: 'TensixFormal.operand_binding' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:17:0: 'TensixFormal.cell_invariant' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:18:0: 'TensixFormal.cell_word' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:19:0: 'TensixFormal.lane_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:20:0: 'TensixFormal.step_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:21:0: 'TensixFormal.census_row' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:22:0: 'TensixFormal.census_cell_row' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:23:0: 'TensixFormal.not_skippable' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:25:0: 'TensixFormal.mt4_lane_term' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:26:0: 'TensixFormal.mt4_lane_term_unique' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:27:0: 'TensixFormal.mt5_acc_term' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:28:0: 'TensixFormal.mt8to10_final_rounding' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:29:0: 'TensixFormal.specLaneTerm_floor' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:31:0: 'TensixFormal.decodeAgrees_all' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:32:0: 'TensixFormal.tensixAlignRow_live' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:33:0: 'TensixFormal.tensixAlignRow_alignSpec' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:34:0: 'TensixFormal.inTable_tensixAlign' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:36:0: 'TensixFormal.glP_prime' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:37:0: 'TensixFormal.layout_step_1' does not depend on any axioms
+info: TensixFormal/Audit.lean:38:0: 'TensixFormal.tableTensixShift_rows' depends on axioms: [propext, Quot.sound]
+info: TensixFormal/Audit.lean:39:0: 'TensixFormal.tableWidth32_rows' depends on axioms: [propext, Quot.sound]
+info: TensixFormal/Audit.lean:41:0: 'TensixFormal.mt4_hypotheses_satisfiable' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:42:0: 'TensixFormal.mt8to10_hypotheses_satisfiable' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:43:0: 'TensixFormal.ScheduleDemo.schedule_constraints_hold' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:45:0: 'TensixFormal.matmul_tensix_sound_hypotheses_satisfiable' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:46:0: 'TensixFormal.traceSmall_cells' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: TensixFormal/Audit.lean:47:0: 'TensixFormal.traceSmall_cell_values' depends on axioms: [propext, Classical.choice, Quot.sound]
+Build completed successfully (18318 jobs).
+OK: 31 axiom reports, none beyond propext, Classical.choice, Quot.sound
+OK: 243 constraints, 154 lookups and 33 channel halves agree at 64 points (15552 constraint values, 11968 lookup and channel tuples)
+OK: small honest trace (128 rows, 8 live): 29828 constraint applications by kind all vanish; 256 operand tuples match the operands; 4 cell exports match the native cell words
+OK: TENSIXALIGN: the Lean row function over a, b < 256, s < 36 gives the committed table's 2359296 tuples (sha256 08527dafbaa163c3d731a4745e208890cd02b35858eba33dd67103b057bf5a6e, 8 s)

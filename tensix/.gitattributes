@@ -1,0 +1,4 @@
+*.e4m3 binary
+*.f32 binary
+*.bin binary
+*.npz binary
